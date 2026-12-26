@@ -454,24 +454,32 @@ defmodule EctoPartition do
     check!(t.retention_action in [:drop, :detach], ":retention_action must be :drop or :detach")
 
     check!(
-      match?(nil, t.retention) or
-        match?({n, u} when is_integer(n) and n > 0 and u in @intervals, t.retention),
+      valid_retention?(t.retention),
       ":retention must be nil or {n, :day | :week | :month} with n > 0"
     )
 
-    check!(
-      t.backfill in [true, false] and not (t.backfill and t.retention == nil),
-      ":backfill must be a boolean and needs :retention"
-    )
+    check!(valid_backfill?(t), ":backfill must be a boolean and needs :retention")
 
     check!(
-      match?(nil, t.before_drop) or is_function(t.before_drop, 2) or
-        match?({m, f, a} when is_atom(m) and is_atom(f) and is_list(a), t.before_drop),
+      valid_hook?(t.before_drop),
       ":before_drop must be a 2-arity function or {module, function, args}"
     )
 
     %{t | table: to_string(t.table)}
   end
+
+  defp valid_retention?(nil), do: true
+  defp valid_retention?({n, unit}) when is_integer(n) and n > 0, do: unit in @intervals
+  defp valid_retention?(_), do: false
+
+  defp valid_backfill?(%{backfill: false}), do: true
+  defp valid_backfill?(%{backfill: true, retention: retention}), do: retention != nil
+  defp valid_backfill?(_), do: false
+
+  defp valid_hook?(nil), do: true
+  defp valid_hook?(fun) when is_function(fun, 2), do: true
+  defp valid_hook?({mod, fun, args}) when is_atom(mod) and is_atom(fun), do: is_list(args)
+  defp valid_hook?(_), do: false
 
   defp check!(true, _message), do: :ok
   defp check!(false, message), do: raise(ArgumentError, "ecto_partition: " <> message)

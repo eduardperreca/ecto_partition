@@ -424,11 +424,13 @@ defmodule EctoPartitionTest do
 
   defmodule Archive do
     # The README example.
+    alias Ecto.Adapters.SQL
+
     def save(repo, partition, dir) do
       path = Path.join(dir, partition.name <> ".csv")
 
       repo
-      |> Ecto.Adapters.SQL.stream("COPY #{partition.name} TO STDOUT WITH (FORMAT csv, HEADER)")
+      |> SQL.stream("COPY #{partition.name} TO STDOUT WITH (FORMAT csv, HEADER)")
       |> Stream.flat_map(& &1.rows)
       |> Stream.into(File.stream!(path))
       |> Stream.run()
