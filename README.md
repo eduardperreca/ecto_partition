@@ -91,7 +91,7 @@ end
 
 ## Why partition
 
-Removing old rows with `DELETE` is slow, writes a lot of WAL and does not give the space back. Dropping a partition is a catalog change. Removing one month of 1,000,000 rows (about 185 MB) from a 2,000,000-row table, on Postgres 17 in Docker on an Apple M1 laptop, two runs ([script](bench/delete_vs_drop.sql)):
+Removing old rows with `DELETE` is slow, writes a lot of WAL and does not give the space back. Dropping a partition is a catalog change. Removing one month of 1,000,000 rows (about 190 MB) from a 2,000,000-row table, on Postgres 17 in Docker on an Apple M1 laptop, two runs ([script](bench/delete_vs_drop.sql)):
 
 | | `DELETE ... WHERE inserted_at < ...` | `DROP TABLE events_p2026_11` |
 |---|---|---|
@@ -100,7 +100,7 @@ Removing old rows with `DELETE` is slow, writes a lot of WAL and does not give t
 | Table size after | 370 MB, same as before, also after `VACUUM` | 194 MB |
 | Dead rows left | 1,000,000 | 0 |
 
-On a busy production table the gap is larger: the `DELETE` competes with live traffic and replicas have to replay all that WAL.
+On a production database the `DELETE` also competes with live queries, and every replica has to receive and replay that WAL.
 
 ## Options
 
