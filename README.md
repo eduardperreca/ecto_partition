@@ -99,6 +99,7 @@ Per table:
 | `premake` | `3` | Periods to create after the current one. |
 | `retention` | `nil` | `{n, :day \| :week \| :month}`. Partitions whose upper bound is older than `now - n` are removed. |
 | `retention_action` | `:drop` | `:drop` or `:detach` (keeps the data as a standalone table). |
+| `before_drop` | `nil` | `fn repo, partition -> ... end` or `{mod, fun, args}`, called before a partition is dropped or detached. Return `:ok` to go ahead; anything else keeps it. See [Archiving](#archiving-before-dropping). |
 | `backfill` | `false` | Also create missing partitions for past periods inside the retention window, for late rows or after an outage. Needs `retention`. |
 
 For the process: `repo`, `tables`, `every` (ms, default one hour), `lock_timeout` (ms, default 5000, 0 for none), `name`. To run two of them, give each an `id` with `Supervisor.child_spec/2`.
@@ -116,6 +117,31 @@ EctoPartition.maintain(MyApp.Repo, [
 ```
 
 It returns what it did, e.g. `[%{table: "events", created: ["events_p2027_02"], dropped: ["events_p2026_08"], skipped: []}]`, and raises on database errors. `EctoPartition.list(repo, "events")` returns each partition as `%{name: "events_p2026_12", from: ~U[2026-12-01 00:00:00.000000Z], to: ~U[2027-01-01 00:00:00.000000Z], default: false}`.
+
+## Archiving before dropping
+
+`before_drop` runs inside the maintenance transaction, holding the table's lock, so it can stream the partition with `COPY`. This writes each partition to a CSV file before it is dropped:
+
+```elixir
+defmodule MyApp.PartitionArchive do
+  def save(repo, partition, dir) do
+    path = Path.join(dir, partition.name <> ".csv")
+
+    repo
+    |> Ecto.Adapters.SQL.stream("COPY #{partition.name} TO STDOUT WITH (FORMAT csv, HEADER)")
+    |> Stream.flat_map(& &1.rows)
+    |> Stream.into(File.stream!(path))
+    |> Stream.run()
+
+    :ok
+  end
+end
+
+[table: "events", interval: :month, retention: {12, :month},
+ before_drop: {MyApp.PartitionArchive, :save, ["/var/archive"]}]
+```
+
+To upload to S3 instead, stream the same rows into your S3 client's multipart upload. If the hook returns anything but `:ok`, the partition is kept, an error is logged and the partition is listed under `skipped`; the next run tries again. If it raises, the run for that table fails and nothing in that batch is dropped.
 
 ## Telemetry
 

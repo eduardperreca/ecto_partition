@@ -422,6 +422,76 @@ defmodule EctoPartitionTest do
     assert output =~ ~r/events_p2027_01\s+2027-01-01 00:00\s+2027-02-01 00:00\s+\d+ \w+/
   end
 
+  defmodule Archive do
+    # The README example.
+    def save(repo, partition, dir) do
+      path = Path.join(dir, partition.name <> ".csv")
+
+      repo
+      |> Ecto.Adapters.SQL.stream("COPY #{partition.name} TO STDOUT WITH (FORMAT csv, HEADER)")
+      |> Stream.flat_map(& &1.rows)
+      |> Stream.into(File.stream!(path))
+      |> Stream.run()
+
+      :ok
+    end
+  end
+
+  @tag :tmp_dir
+  test "before_drop archives partitions before they are dropped", %{tmp_dir: dir} do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 2]],
+      now: ~U[2026-09-10 00:00:00Z]
+    )
+
+    Repo.query!(
+      "INSERT INTO events VALUES (1, '2026-09-15 00:00:00+00'), (2, '2026-10-15 00:00:00+00')"
+    )
+
+    table = [
+      table: "events",
+      interval: :month,
+      premake: 0,
+      retention: {1, :month},
+      before_drop: {Archive, :save, [dir]}
+    ]
+
+    assert [%{dropped: ["events_p2026_09", "events_p2026_10"]}] =
+             EctoPartition.maintain(Repo, [table], now: ~U[2026-12-10 00:00:00Z])
+
+    assert File.read!(Path.join(dir, "events_p2026_09.csv")) ==
+             "id,at\n1,2026-09-15 02:00:00+02\n"
+  end
+
+  test "a partition is kept when before_drop does not return :ok" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :day, premake: 4]],
+      now: ~U[2026-12-01 00:00:00Z]
+    )
+
+    hook = fn _repo, p ->
+      if p.name == "events_p2026_12_02", do: {:error, :upload_failed}, else: :ok
+    end
+
+    table = [table: "events", interval: :day, premake: 0, retention: {1, :day}, before_drop: hook]
+
+    log =
+      capture_log(fn ->
+        assert [%{dropped: dropped, skipped: ["events_p2026_12_02"]}] =
+                 EctoPartition.maintain(Repo, [table],
+                   now: ~U[2026-12-06 00:00:00Z],
+                   batch_size: 1
+                 )
+
+        assert dropped == ["events_p2026_12_01", "events_p2026_12_03", "events_p2026_12_04"]
+      end)
+
+    assert log =~ "kept events_p2026_12_02: before_drop returned {:error, :upload_failed}"
+    assert names() == ["events_p2026_12_02", "events_p2026_12_05", "events_p2026_12_06"]
+  end
+
   defmodule CreateEvents do
     use Ecto.Migration
 

@@ -28,6 +28,12 @@ defmodule EctoPartition do
       is older than `now - n units` are removed. Default `nil` (keep everything).
     * `:retention_action` - `:drop` (default) or `:detach`. Detached partitions
       stay in the database as normal tables.
+    * `:before_drop` - called as `fun.(repo, partition)` or
+      `apply(mod, fun, [repo, partition | args])` before a partition is
+      dropped or detached, inside the maintenance transaction. Return `:ok`
+      to go ahead. Anything else keeps the partition, logs an error and lists
+      it under `skipped`. Use it to archive the rows first. If the hook
+      raises, or a query in it fails, the run for that table fails.
     * `:backfill` - when `true`, also create missing partitions for past
       periods inside the retention window, for rows that arrive late or after
       an outage. Needs `:retention`. Default `false`.
@@ -77,7 +83,8 @@ defmodule EctoPartition do
 
   With `retention_action: :detach`, `dropped` lists the detached partitions.
   `skipped` lists partitions that could not be created because the table's
-  `DEFAULT` partition has rows in their range (a warning is logged).
+  `DEFAULT` partition has rows in their range (a warning is logged), and
+  partitions kept because `:before_drop` did not return `:ok`.
 
   Raises `ArgumentError` on bad options and `Postgrex.Error` on database errors.
 
@@ -174,7 +181,7 @@ defmodule EctoPartition do
         skipped: acc.skipped ++ batch.skipped
     }
 
-    if length(batch.created) + length(batch.dropped) < opts[:batch_size],
+    if length(batch.created) + length(batch.dropped) + length(batch.kept) < opts[:batch_size],
       do: acc,
       else: run_batches(repo, t, now, opts, acc)
   end
@@ -199,10 +206,13 @@ defmodule EctoPartition do
         repo.query!("SELECT set_config('lock_timeout', $1, true)", ["#{opts[:lock_timeout]}ms"])
         budget = opts[:batch_size]
         {created, skipped} = create_missing(repo, t, key, existing, now, budget, skipped_before)
-        dropped = expire(repo, t, existing, now, budget - length(created))
+
+        {dropped, kept} =
+          expire(repo, t, existing, now, budget - length(created), skipped_before)
+
         repo.query!("SELECT set_config('lock_timeout', $1, true)", [old_timeout])
 
-        %{created: created, dropped: dropped, skipped: skipped}
+        %{created: created, dropped: dropped, skipped: skipped ++ kept, kept: kept}
       end)
 
     result
@@ -341,19 +351,22 @@ defmodule EctoPartition do
     end
   end
 
-  defp expire(_repo, %{retention: nil}, _existing, _now, _budget), do: []
+  defp expire(_repo, %{retention: nil}, _existing, _now, _budget, _skipped_before), do: {[], []}
 
-  defp expire(repo, t, existing, now, budget) do
+  defp expire(repo, t, existing, now, budget, skipped_before) do
     cutoff = cutoff(t, now)
 
     expired =
       existing
       |> Enum.filter(fn p ->
-        match?(%DateTime{}, p.to) and DateTime.compare(p.to, cutoff) != :gt
+        match?(%DateTime{}, p.to) and DateTime.compare(p.to, cutoff) != :gt and
+          p.name not in skipped_before
       end)
       |> Enum.take(budget)
 
-    for %{name: name, to: to} <- expired do
+    {dropped, kept} = Enum.split_with(expired, &before_drop(t.before_drop, repo, &1))
+
+    for %{name: name, to: to} <- dropped do
       case t.retention_action do
         :drop ->
           repo.query!("DROP TABLE #{name}")
@@ -363,10 +376,31 @@ defmodule EctoPartition do
           repo.query!("ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name}")
           Logger.info("ecto_partition: detached #{name} (upper bound #{to})")
       end
+    end
 
-      name
+    {Enum.map(dropped, & &1.name), Enum.map(kept, & &1.name)}
+  end
+
+  # Runs in the maintenance transaction, so the hook can read the partition
+  # with Repo.stream and no other node drops it meanwhile.
+  defp before_drop(nil, _repo, _partition), do: true
+
+  defp before_drop(hook, repo, partition) do
+    case call_hook(hook, repo, partition) do
+      :ok ->
+        true
+
+      other ->
+        Logger.error(
+          "ecto_partition: kept #{partition.name}: before_drop returned #{inspect(other)}"
+        )
+
+        false
     end
   end
+
+  defp call_hook({mod, fun, args}, repo, partition), do: apply(mod, fun, [repo, partition | args])
+  defp call_hook(fun, repo, partition), do: fun.(repo, partition)
 
   defp cutoff(%{retention: {n, unit}}, now), do: DateTime.shift(now, [{unit, -n}])
 
@@ -409,7 +443,8 @@ defmodule EctoPartition do
         premake: 3,
         retention: nil,
         retention_action: :drop,
-        backfill: false
+        backfill: false,
+        before_drop: nil
       ])
       |> Map.new()
 
@@ -427,6 +462,12 @@ defmodule EctoPartition do
     check!(
       t.backfill in [true, false] and not (t.backfill and t.retention == nil),
       ":backfill must be a boolean and needs :retention"
+    )
+
+    check!(
+      match?(nil, t.before_drop) or is_function(t.before_drop, 2) or
+        match?({m, f, a} when is_atom(m) and is_atom(f) and is_list(a), t.before_drop),
+      ":before_drop must be a 2-arity function or {module, function, args}"
     )
 
     %{t | table: to_string(t.table)}
