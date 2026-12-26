@@ -89,6 +89,19 @@ schema "events" do
 end
 ```
 
+## Why partition
+
+Removing old rows with `DELETE` is slow, writes a lot of WAL and does not give the space back. Dropping a partition is a catalog change. Removing one month of 1,000,000 rows (about 185 MB) from a 2,000,000-row table, on Postgres 17 in Docker on an Apple M1 laptop, two runs ([script](bench/delete_vs_drop.sql)):
+
+| | `DELETE ... WHERE inserted_at < ...` | `DROP TABLE events_p2026_11` |
+|---|---|---|
+| Time | 1.0 to 1.2 s, then `VACUUM` 0.9 to 3.6 s | 30 to 77 ms |
+| WAL written | 196 MB | 68 to 82 kB |
+| Table size after | 370 MB, same as before, also after `VACUUM` | 194 MB |
+| Dead rows left | 1,000,000 | 0 |
+
+On a busy production table the gap is larger: the `DELETE` competes with live traffic and replicas have to replay all that WAL.
+
 ## Options
 
 Per table:
