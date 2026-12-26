@@ -139,7 +139,7 @@ defmodule EctoPartition do
       SELECT c.oid::regclass::text AS name,
              pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT' AS def,
              regexp_match(pg_get_expr(c.relpartbound, c.oid),
-                          'FROM \(''([^'']+)''\) TO \(''([^'']+)''\)') AS b
+                          'FROM \((?:''([^'']+)''|MINVALUE)\) TO \((?:''([^'']+)''|MAXVALUE)\)') AS b
       FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
       WHERE i.inhparent = $1::text::regclass
     )
