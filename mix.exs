@@ -34,6 +34,7 @@ defmodule EctoPartition.MixProject do
       {:ecto_sql, "~> 3.10"},
       {:postgrex, ">= 0.17.0"},
       {:telemetry, "~> 1.0"},
+      {:igniter, "~> 0.9", optional: true},
       {:ex_doc, ">= 0.0.0", only: :dev, runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}
