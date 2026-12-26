@@ -64,10 +64,14 @@ defmodule EctoPartition do
         }
 
   @doc """
-  Runs maintenance for each table, one transaction per table.
+  Runs maintenance for each table, in transactions of its own.
 
-  Each transaction takes `pg_advisory_xact_lock` on the table name, so it is
-  safe to run from several nodes at once. Returns what was done:
+  Each transaction takes `pg_advisory_xact_lock` on the table, so it is safe
+  to run from several nodes at once. A transaction creates or drops at most
+  10 partitions; when there is more to do, for example on a first run with
+  `backfill`, it commits and continues in a new one, so it stays within
+  `max_locks_per_transaction`. Inside a surrounding transaction (a migration)
+  everything runs in that transaction. Returns what was done:
 
       [%{table: "events", created: ["events_p2027_03"], dropped: ["events_p2025_11"], skipped: []}]
 
@@ -96,7 +100,8 @@ defmodule EctoPartition do
   """
   @spec maintain(Ecto.Repo.t(), [keyword()], keyword()) :: [result()]
   def maintain(repo, tables, opts \\ []) do
-    opts = Keyword.validate!(opts, now: nil, lock_timeout: 5_000)
+    # :batch_size is internal, for tests.
+    opts = Keyword.validate!(opts, now: nil, lock_timeout: 5_000, batch_size: 10)
     now = DateTime.shift_zone!(opts[:now] || DateTime.utc_now(), "Etc/UTC")
 
     check!(
@@ -105,7 +110,7 @@ defmodule EctoPartition do
     )
 
     tables = Enum.map(tables, &normalize!/1)
-    Enum.map(tables, &maintain_table(repo, &1, now, opts[:lock_timeout]))
+    Enum.map(tables, &maintain_table(repo, &1, now, opts))
   end
 
   @doc """
@@ -145,16 +150,36 @@ defmodule EctoPartition do
     end
   end
 
-  defp maintain_table(repo, t, now, lock_timeout) do
+  defp maintain_table(repo, t, now, opts) do
     meta = %{repo: repo, table: t.table}
+    acc = %{table: t.table, created: [], dropped: [], skipped: []}
 
     :telemetry.span([:ecto_partition, :maintain], meta, fn ->
-      result = run_transaction(repo, t, now, lock_timeout)
+      result = run_batches(repo, t, now, opts, acc)
       {result, Map.merge(meta, Map.take(result, [:created, :dropped, :skipped]))}
     end)
   end
 
-  defp run_transaction(repo, t, now, lock_timeout) do
+  # Each transaction makes at most :batch_size changes. Every new or dropped
+  # partition holds locks until commit, so doing hundreds at once (a first
+  # run with backfill on a daily table) could run out of lock table space
+  # (max_locks_per_transaction). Batches repeat until one has room to spare.
+  defp run_batches(repo, t, now, opts, acc) do
+    batch = run_transaction(repo, t, now, opts, acc.skipped)
+
+    acc = %{
+      acc
+      | created: acc.created ++ batch.created,
+        dropped: acc.dropped ++ batch.dropped,
+        skipped: acc.skipped ++ batch.skipped
+    }
+
+    if length(batch.created) + length(batch.dropped) < opts[:batch_size],
+      do: acc,
+      else: run_batches(repo, t, now, opts, acc)
+  end
+
+  defp run_transaction(repo, t, now, opts, skipped_before) do
     {:ok, result} =
       repo.transaction(fn ->
         # Keyed on the table's oid, so "events" and "public.events" share a lock.
@@ -171,12 +196,13 @@ defmodule EctoPartition do
         # limited, and restored after so a surrounding transaction (such as a
         # migration) keeps its own setting.
         %{rows: [[old_timeout]]} = repo.query!("SHOW lock_timeout")
-        repo.query!("SELECT set_config('lock_timeout', $1, true)", ["#{lock_timeout}ms"])
-        {created, skipped} = create_missing(repo, t, key, existing, now)
-        dropped = expire(repo, t, existing, now)
+        repo.query!("SELECT set_config('lock_timeout', $1, true)", ["#{opts[:lock_timeout]}ms"])
+        budget = opts[:batch_size]
+        {created, skipped} = create_missing(repo, t, key, existing, now, budget, skipped_before)
+        dropped = expire(repo, t, existing, now, budget - length(created))
         repo.query!("SELECT set_config('lock_timeout', $1, true)", [old_timeout])
 
-        %{table: t.table, created: created, dropped: dropped, skipped: skipped}
+        %{created: created, dropped: dropped, skipped: skipped}
       end)
 
     result
@@ -207,7 +233,7 @@ defmodule EctoPartition do
     end
   end
 
-  defp create_missing(repo, t, key, existing, now) do
+  defp create_missing(repo, t, key, existing, now, budget, skipped_before) do
     current = period_start(DateTime.to_date(now), t.interval)
     last = Date.shift(current, [{t.interval, t.premake}])
 
@@ -226,15 +252,27 @@ defmodule EctoPartition do
             |> Enum.take_while(&(Date.compare(&1, last) != :gt)),
           to = next(from, t.interval),
           not Enum.any?(existing, &overlaps?(&1, midnight(from), midnight(to))),
-          do: {from, to, partition_name(t.table, suffix(from, t.interval))}
+          name = partition_name(t.table, suffix(from, t.interval)),
+          name not in skipped_before,
+          do: {from, to, name}
 
-    {created, skipped} =
-      Enum.split_with(periods, fn {from, to, name} ->
-        not default_has_rows?(repo, default, key, from, to, name)
+    # Stop checking the DEFAULT partition once the batch is full.
+    {planned, skipped} =
+      Enum.reduce_while(periods, {[], []}, fn {from, to, name} = period, {planned, skipped} ->
+        cond do
+          length(planned) == budget ->
+            {:halt, {planned, skipped}}
+
+          default_has_rows?(repo, default, key, from, to, name) ->
+            {:cont, {planned, [name | skipped]}}
+
+          true ->
+            {:cont, {[period | planned], skipped}}
+        end
       end)
 
     created =
-      for {from, to, name} <- created do
+      for {from, to, name} <- Enum.reverse(planned) do
         repo.query!("""
         CREATE TABLE #{quote_name(name)} PARTITION OF #{quote_name(t.table)}
         FOR VALUES FROM (#{literal(from)}) TO (#{literal(to)})
@@ -244,7 +282,7 @@ defmodule EctoPartition do
         name
       end
 
-    {printed_names(repo, created), for({_, _, name} <- skipped, do: name)}
+    {printed_names(repo, created), Enum.reverse(skipped)}
   end
 
   # Postgres refuses to create a partition for a range that has rows in the
@@ -303,12 +341,19 @@ defmodule EctoPartition do
     end
   end
 
-  defp expire(_repo, %{retention: nil}, _existing, _now), do: []
+  defp expire(_repo, %{retention: nil}, _existing, _now, _budget), do: []
 
-  defp expire(repo, t, existing, now) do
+  defp expire(repo, t, existing, now, budget) do
     cutoff = cutoff(t, now)
 
-    for %{name: name, to: %DateTime{} = to} <- existing, DateTime.compare(to, cutoff) != :gt do
+    expired =
+      existing
+      |> Enum.filter(fn p ->
+        match?(%DateTime{}, p.to) and DateTime.compare(p.to, cutoff) != :gt
+      end)
+      |> Enum.take(budget)
+
+    for %{name: name, to: to} <- expired do
       case t.retention_action do
         :drop ->
           repo.query!("DROP TABLE #{name}")

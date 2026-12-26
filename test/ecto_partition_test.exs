@@ -267,11 +267,16 @@ defmodule EctoPartitionTest do
 
     log =
       capture_log(fn ->
+        # batch_size: 1 so the skipped period spans several batches.
         assert [%{created: ["events_p2026_12", "events_p2027_02"], skipped: ["events_p2027_01"]}] =
-                 EctoPartition.maintain(Repo, [table], now: ~U[2026-12-26 10:00:00Z])
+                 EctoPartition.maintain(Repo, [table],
+                   now: ~U[2026-12-26 10:00:00Z],
+                   batch_size: 1
+                 )
       end)
 
     assert log =~ "events_default has rows in [2027-01-01, 2027-02-01)"
+    assert length(String.split(log, "skipped events_p2027_01")) == 2
   end
 
   test "telemetry events" do
@@ -327,6 +332,32 @@ defmodule EctoPartitionTest do
 
     assert [%{created: [], dropped: []}] =
              EctoPartition.maintain(Repo, [table], now: ~U[2026-12-26 10:00:00Z])
+  end
+
+  test "many changes are split into transactions of at most :batch_size" do
+    create_events("timestamptz")
+
+    xacts = fn ->
+      Repo.query!(
+        "SELECT count(DISTINCT c.xmin::text) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE i.inhparent = 'events'::regclass"
+      ).rows
+    end
+
+    table = [table: "events", interval: :day, premake: 7]
+
+    [%{created: created}] =
+      EctoPartition.maintain(Repo, [table], now: ~U[2026-12-01 10:00:00Z], batch_size: 3)
+
+    assert length(created) == 8
+    assert xacts.() == [[3]]
+
+    table = [table: "events", interval: :day, premake: 0, retention: {1, :day}]
+
+    [%{created: ["events_p2026_12_09"], dropped: dropped}] =
+      EctoPartition.maintain(Repo, [table], now: ~U[2026-12-09 10:00:00Z], batch_size: 3)
+
+    assert dropped == Enum.map(1..7, &"events_p2026_12_0#{&1}")
+    assert names() == ["events_p2026_12_08", "events_p2026_12_09"]
   end
 
   test "backfill needs retention" do
