@@ -404,12 +404,11 @@ defmodule EctoPartition do
 
   defp cutoff(%{retention: {n, unit}}, now), do: DateTime.shift(now, [{unit, -n}])
 
-  # Partitions without both bounds (DEFAULT, MINVALUE, MAXVALUE) are skipped
-  # here. If one of them really overlaps, Postgres rejects the CREATE.
-  defp overlaps?(%{from: %DateTime{} = a, to: %DateTime{} = b}, from, to),
-    do: DateTime.before?(a, to) and DateTime.after?(b, from)
+  # A nil bound is MINVALUE or MAXVALUE. The DEFAULT partition has no range.
+  defp overlaps?(%{default: true}, _from, _to), do: false
 
-  defp overlaps?(_, _, _), do: false
+  defp overlaps?(%{from: a, to: b}, from, to),
+    do: (a == nil or DateTime.before?(a, to)) and (b == nil or DateTime.after?(b, from))
 
   defp period_start(date, :day), do: date
   defp period_start(date, :week), do: Date.beginning_of_week(date, :monday)

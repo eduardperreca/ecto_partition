@@ -8,7 +8,7 @@ defmodule EctoPartitionTest do
   alias Mix.Tasks.EctoPartition.Status
 
   @long "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-  @cleanup ~s(DROP TABLE IF EXISTS events, events_p2026_01, plain, #{@long}, "my ""events""" CASCADE)
+  @cleanup ~s(DROP TABLE IF EXISTS events, events_p2026_01, events_old, plain, #{@long}, "my ""events""" CASCADE)
 
   setup do
     Repo.query!(@cleanup)
@@ -125,6 +125,24 @@ defmodule EctoPartitionTest do
     assert names() == ["events_p2026_12", "q1", "events_p2027_04"]
   after
     Repo.query!("DROP TABLE IF EXISTS q1")
+  end
+
+  test "partitions bounded by MINVALUE or MAXVALUE are respected" do
+    create_events("timestamptz")
+
+    Repo.query!(
+      "CREATE TABLE events_old PARTITION OF events FOR VALUES FROM (MINVALUE) TO ('2027-01-01 00:00:00+00')"
+    )
+
+    Repo.query!(
+      "CREATE TABLE events_future PARTITION OF events FOR VALUES FROM ('2027-03-01 00:00:00+00') TO (MAXVALUE)"
+    )
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 4]],
+      now: ~U[2026-12-26 10:00:00Z]
+    )
+
+    assert names() == ["events_old", "events_p2027_01", "events_p2027_02", "events_future"]
   end
 
   test "concurrent runs create each partition once" do
