@@ -335,6 +335,21 @@ defmodule EctoPartitionTest do
     end
   end
 
+  test "a partition key that is an expression" do
+    Repo.query!(
+      "CREATE TABLE events (id bigint, at timestamptz NOT NULL) PARTITION BY RANGE ((at AT TIME ZONE 'UTC'))"
+    )
+
+    Repo.query!("CREATE TABLE events_default PARTITION OF events DEFAULT")
+    Repo.query!("INSERT INTO events VALUES (1, '2027-01-15 00:00:00+00')")
+    table = [table: "events", interval: :month, premake: 1]
+
+    capture_log(fn ->
+      assert [%{created: ["events_p2026_12"], skipped: ["events_p2027_01"]}] =
+               EctoPartition.maintain(Repo, [table], now: ~U[2026-12-26 10:00:00Z])
+    end)
+  end
+
   test "mix ecto_partition.status" do
     create_events("timestamptz")
     Repo.query!("CREATE TABLE events_default PARTITION OF events DEFAULT")

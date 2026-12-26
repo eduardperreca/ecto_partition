@@ -192,7 +192,8 @@ defmodule EctoPartition do
 
     case rows do
       [["RANGE (" <> rest]] ->
-        key = String.trim_trailing(rest, ")")
+        # Only the last ")": an expression key ends in "))".
+        key = binary_part(rest, 0, byte_size(rest) - 1)
 
         if t.column && key != to_string(t.column) do
           raise ArgumentError,
