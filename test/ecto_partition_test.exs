@@ -159,7 +159,7 @@ defmodule EctoPartitionTest do
     use Ecto.Migration
 
     # The README example.
-    def change do
+    def up do
       create table(:events, primary_key: false, options: "PARTITION BY RANGE (inserted_at)") do
         add(:id, :bigserial, primary_key: true)
         add(:name, :string, null: false)
@@ -172,6 +172,8 @@ defmodule EctoPartitionTest do
         [table: "events", column: :inserted_at, interval: :month, premake: 3]
       ])
     end
+
+    def down, do: drop(table(:events))
   end
 
   test "partitions can be created in the migration that creates the table" do
@@ -179,6 +181,9 @@ defmodule EctoPartitionTest do
     assert :ok = Ecto.Migrator.up(Repo, 1, CreateEvents, log: false)
     assert length(names()) == 4
     Repo.query!("INSERT INTO events (name, inserted_at) VALUES ('signup', now())")
+
+    assert :ok = Ecto.Migrator.down(Repo, 1, CreateEvents, log: false)
+    assert {:error, _} = Repo.query("SELECT 1 FROM events")
   after
     Repo.query("DELETE FROM schema_migrations WHERE version = 1")
   end
