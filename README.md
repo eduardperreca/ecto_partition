@@ -1,6 +1,8 @@
 # EctoPartition
 
 [![CI](https://github.com/eduardperreca/ecto_partition/actions/workflows/ci.yml/badge.svg)](https://github.com/eduardperreca/ecto_partition/actions/workflows/ci.yml)
+[![Hex](https://img.shields.io/hexpm/v/ecto_partition.svg)](https://hex.pm/packages/ecto_partition)
+[![Docs](https://img.shields.io/badge/hex-docs-blue.svg)](https://hexdocs.pm/ecto_partition)
 
 Tables like `events`, `logs` and `audit_rows` grow forever, and keeping them partitioned usually means a cron script that someone has to remember to fix. EctoPartition creates next month's partitions and drops last year's from inside your Ecto app, with no Postgres extension.
 
