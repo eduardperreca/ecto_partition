@@ -381,6 +381,29 @@ defmodule EctoPartitionTest do
     end)
   end
 
+  @tag :tmp_dir
+  test "mix ecto_partition.gen.migration writes a migration that runs", %{tmp_dir: dir} do
+    Mix.shell(Mix.Shell.Process)
+    on_exit(fn -> Mix.shell(Mix.Shell.IO) end)
+
+    args = ~w(events --interval week --premake 2 -r #{inspect(Repo)} --migrations-path #{dir})
+
+    [file] = Mix.Tasks.EctoPartition.Gen.Migration.run(args)
+    assert Path.basename(file) =~ ~r/^\d{14}_create_events\.exs$/
+
+    assert [_version] = Ecto.Migrator.run(Repo, dir, :up, all: true, log: false)
+
+    assert length(names()) == 3
+    Repo.query!("INSERT INTO events (inserted_at) VALUES (now())")
+
+    Ecto.Migrator.run(Repo, dir, :down, all: true, log: false)
+    assert {:error, _} = Repo.query("SELECT 1 FROM events")
+
+    assert_raise Mix.Error, ~r/already a migration/, fn ->
+      Mix.Tasks.EctoPartition.Gen.Migration.run(args)
+    end
+  end
+
   test "mix ecto_partition.status" do
     create_events("timestamptz")
     Repo.query!("CREATE TABLE events_default PARTITION OF events DEFAULT")

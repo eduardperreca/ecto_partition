@@ -14,7 +14,13 @@ Tables like `events`, `logs` and `audit_rows` grow forever, and keeping them par
 {:ecto_partition, "~> 0.1"}
 ```
 
-**2. Create a partitioned table** in a normal migration. The partition column has to be part of the primary key.
+**2. Create a partitioned table** in a normal migration. Generate it with
+
+```
+mix ecto_partition.gen.migration events --column inserted_at --interval month
+```
+
+or write it yourself. The partition column has to be part of the primary key.
 
 ```elixir
 defmodule MyApp.Repo.Migrations.CreateEvents do
