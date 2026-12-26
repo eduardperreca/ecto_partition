@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0 - 2026-12-26
+
+Added
+
+- `mix ecto_partition.gen.migration` writes the migration for a new partitioned table, including its first partitions.
+- `before_drop` option: a function or `{mod, fun, args}` called before a partition is dropped or detached, for archiving. Anything but `:ok` keeps the partition.
+- Integer range partitioning with `interval: {:integer, size}`, following the largest key.
+- `mix ecto_partition.install` for `mix igniter.install ecto_partition`. Igniter is an optional dependency.
+- A guide for converting an existing table, run by the test suite.
+- A measured comparison of `DELETE` and dropping a partition in the README, with its script.
+- CONTRIBUTING.md and issue templates.
+
+Fixed
+
+- Partitions bounded by `MINVALUE` or `MAXVALUE` were not seen as covering their range, so maintenance tried to create an overlapping partition and failed. `list/2` now returns their bounded side.
+
 ## 0.2.1 - 2026-12-26
 
 Fixed

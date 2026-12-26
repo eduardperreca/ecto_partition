@@ -91,7 +91,7 @@ end
 
 ## Why partition
 
-Removing old rows with `DELETE` is slow, writes a lot of WAL and does not give the space back. Dropping a partition is a catalog change. Removing one month of 1,000,000 rows (about 190 MB) from a 2,000,000-row table, on Postgres 17 in Docker on an Apple M1 laptop, two runs ([script](bench/delete_vs_drop.sql)):
+Removing old rows with `DELETE` is slow, writes a lot of WAL and does not give the space back. Dropping a partition is a catalog change. Removing one month of 1,000,000 rows (about 190 MB) from a 2,000,000-row table, on Postgres 17 in Docker on an Apple M1 laptop, two runs ([script](https://github.com/eduardperreca/ecto_partition/blob/main/bench/delete_vs_drop.sql)):
 
 | | `DELETE ... WHERE inserted_at < ...` | `DROP TABLE events_p2026_11` |
 |---|---|---|
@@ -222,9 +222,13 @@ pg_partman is the standard tool and does much more. But it is an extension: on m
 
 ## Not supported yet
 
-- List and hash partitioning, sub-partitioning, intervals other than day, week and month.
+- List and hash partitioning, sub-partitioning, and time intervals other than day, week and month ([yearly is open](https://github.com/eduardperreca/ecto_partition/issues/4)).
 - `DETACH PARTITION CONCURRENTLY` (detaching and dropping take a short `ACCESS EXCLUSIVE` lock on the parent).
 - Filling gaps in the past without `retention` (there is no window to fill).
+
+## Contributing
+
+See [CONTRIBUTING.md](https://github.com/eduardperreca/ecto_partition/blob/main/CONTRIBUTING.md). Issues labelled [good first issue](https://github.com/eduardperreca/ecto_partition/labels/good%20first%20issue) are small and described in detail.
 
 ## License
 
