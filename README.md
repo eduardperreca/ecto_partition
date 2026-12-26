@@ -60,17 +60,16 @@ That's it. On start and then every hour it makes sure the current month and the 
 [info] ecto_partition: dropped events_p2026_08 (upper bound 2026-09-01 00:00:00.000000Z)
 ```
 
-And `EctoPartition.list(MyApp.Repo, "events")` returned:
+And `mix ecto_partition.status` printed:
 
-```elixir
-[
-  %{name: "events_p2026_09", from: ~U[2026-09-01 00:00:00.000000Z], to: ~U[2026-10-01 00:00:00.000000Z]},
-  %{name: "events_p2026_10", from: ~U[2026-10-01 00:00:00.000000Z], to: ~U[2026-11-01 00:00:00.000000Z]},
-  %{name: "events_p2026_11", from: ~U[2026-11-01 00:00:00.000000Z], to: ~U[2026-12-01 00:00:00.000000Z]},
-  %{name: "events_p2026_12", from: ~U[2026-12-01 00:00:00.000000Z], to: ~U[2027-01-01 00:00:00.000000Z]},
-  %{name: "events_p2027_01", from: ~U[2027-01-01 00:00:00.000000Z], to: ~U[2027-02-01 00:00:00.000000Z]},
-  %{name: "events_p2027_02", from: ~U[2027-02-01 00:00:00.000000Z], to: ~U[2027-03-01 00:00:00.000000Z]}
-]
+```
+events (6 partitions, bounds in UTC)
+  events_p2026_09  2026-09-01 00:00  2026-10-01 00:00  3584 kB
+  events_p2026_10  2026-10-01 00:00  2026-11-01 00:00  3696 kB
+  events_p2026_11  2026-11-01 00:00  2026-12-01 00:00  3584 kB
+  events_p2026_12  2026-12-01 00:00  2027-01-01 00:00  2416 kB
+  events_p2027_01  2027-01-01 00:00  2027-02-01 00:00  16 kB
+  events_p2027_02  2027-02-01 00:00  2027-03-01 00:00  16 kB
 ```
 
 The Ecto schema needs nothing special:
@@ -94,10 +93,11 @@ Per table:
 | `premake` | `3` | Periods to create after the current one. |
 | `retention` | `nil` | `{n, :day \| :week \| :month}`. Partitions whose upper bound is older than `now - n` are removed. |
 | `retention_action` | `:drop` | `:drop` or `:detach` (keeps the data as a standalone table). |
+| `backfill` | `false` | Also create missing partitions for past periods inside the retention window, for late rows or after an outage. Needs `retention`. |
 
-For the process: `repo`, `tables`, `every` (ms, default one hour), `lock_timeout` (ms, default 5000), `name`.
+For the process: `repo`, `tables`, `every` (ms, default one hour), `lock_timeout` (ms, default 5000, 0 for none), `name`. To run two of them, give each an `id` with `Supervisor.child_spec/2`.
 
-Partitions are named `events_p2026_12`, `events_p2026w52` and `events_p2026_12_26`. Bounds are UTC midnights and work for `timestamptz`, `timestamp` and `date` columns.
+Partitions are named `events_p2026_12`, `events_p2026w52` and `events_p2026_12_26`. Names that would go over Postgres's 63-byte limit get a shortened table part and a hash. Bounds are UTC midnights, so a `:day` partition holds one UTC day. They work for `timestamptz`, `timestamp` (stored as UTC, as Ecto does) and `date` columns, and for a key that is an expression on one of them.
 
 ## Using Oban or another scheduler
 
@@ -109,13 +109,48 @@ EctoPartition.maintain(MyApp.Repo, [
 ])
 ```
 
-It returns what it did, e.g. `[%{table: "events", created: ["events_p2027_02"], dropped: ["events_p2026_08"]}]`, and raises on database errors.
+It returns what it did, e.g. `[%{table: "events", created: ["events_p2027_02"], dropped: ["events_p2026_08"], skipped: []}]`, and raises on database errors. `EctoPartition.list(repo, "events")` returns each partition as `%{name: "events_p2026_12", from: ~U[2026-12-01 00:00:00.000000Z], to: ~U[2027-01-01 00:00:00.000000Z], default: false}`.
+
+## Telemetry
+
+Each table maintained is a `:telemetry.span/3`: `[:ecto_partition, :maintain, :start | :stop | :exception]`. Metadata has `:repo` and `:table`, and `:stop` adds `:created`, `:dropped` and `:skipped`. To alert when maintenance fails:
+
+```elixir
+defmodule MyApp.PartitionAlerts do
+  require Logger
+
+  def attach do
+    :telemetry.attach("partition-alerts", [:ecto_partition, :maintain, :exception], &__MODULE__.handle_event/4, nil)
+  end
+
+  def handle_event(_event, _measurements, meta, _config) do
+    Logger.error("partition maintenance failed for #{meta.table}: #{inspect(meta.reason)}")
+  end
+end
+```
+
+## DEFAULT partitions
+
+If the table has a `DEFAULT` partition, Postgres will not create a partition for a range that has rows in it. EctoPartition checks first: it skips that period, logs a warning, lists it under `skipped` and carries on with the other periods and retention. To fix it, move the rows out in one transaction, and the next run creates the partition:
+
+```sql
+BEGIN;
+CREATE TEMP TABLE moving ON COMMIT DROP AS
+  SELECT * FROM events_default WHERE inserted_at >= '2027-01-01 00:00:00+00' AND inserted_at < '2027-02-01 00:00:00+00';
+DELETE FROM events_default WHERE inserted_at >= '2027-01-01 00:00:00+00' AND inserted_at < '2027-02-01 00:00:00+00';
+CREATE TABLE events_p2027_01 PARTITION OF events
+  FOR VALUES FROM ('2027-01-01 00:00:00+00') TO ('2027-02-01 00:00:00+00');
+INSERT INTO events SELECT * FROM moving;
+COMMIT;
+```
+
+Creating any partition while a `DEFAULT` partition exists makes Postgres scan the default partition, so keep it small or don't have one.
 
 ## How it works
 
-- Existing partitions and their bounds are read from the catalog (`pg_inherits` and `pg_get_expr(relpartbound)`), not from their names. Partitions you created by hand are left alone, and no partition is created over a range one of them already covers.
-- Each table is maintained in its own transaction holding `pg_advisory_xact_lock`, so every node of your app can run it at the same time.
-- `lock_timeout` is set inside that transaction, so maintenance gives up instead of queueing behind a long query and blocking everything else on the table. A failed run is logged and tried again on the next tick.
+- Existing partitions and their bounds are read from the catalog (`pg_inherits` and `pg_get_expr(relpartbound)`), not from their names. No partition is created over a range that one you made by hand already covers. Retention does apply to them: a partition whose upper bound is past the cutoff is removed, whoever made it.
+- Each table is maintained in its own transaction holding `pg_advisory_xact_lock` on the table's oid, so every node of your app can run it at the same time.
+- `lock_timeout` is set inside that transaction, so maintenance gives up instead of queueing behind a long query and blocking everything else on the table. A failed run is logged, emits a telemetry exception event and is tried again on the next tick. One failing table does not stop the others.
 
 ## Why not pg_partman?
 
@@ -126,8 +161,7 @@ pg_partman is the standard tool and does much more. But it is an extension: on m
 - Converting an existing, non-partitioned table.
 - List and hash partitioning, sub-partitioning, intervals other than day, week and month.
 - `DETACH PARTITION CONCURRENTLY` (detaching and dropping take a short `ACCESS EXCLUSIVE` lock on the parent).
-- Telemetry events (only `Logger` for now).
-- Filling gaps in the past: partitions are created from the current period forward.
+- Filling gaps in the past without `retention` (there is no window to fill).
 
 ## License
 

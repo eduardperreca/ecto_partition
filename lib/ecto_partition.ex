@@ -91,7 +91,7 @@ defmodule EctoPartition do
 
     * `:now` - the time to compute periods from. Default `DateTime.utc_now()`.
     * `:lock_timeout` - milliseconds to wait for table locks while creating or
-      dropping partitions. Default `5000`. This keeps a long-running query on
+      dropping partitions. Default `5000`. `0` means no limit. This keeps a long-running query on
       the table from making maintenance queue up and block other queries.
   """
   @spec maintain(Ecto.Repo.t(), [keyword()], keyword()) :: [result()]
