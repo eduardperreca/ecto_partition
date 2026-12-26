@@ -46,6 +46,20 @@ defmodule EctoPartition do
 
   @intervals [:day, :week, :month]
 
+  @type partition :: %{
+          name: String.t(),
+          from: DateTime.t() | nil,
+          to: DateTime.t() | nil,
+          default: boolean()
+        }
+
+  @type result :: %{
+          table: String.t(),
+          created: [String.t()],
+          dropped: [String.t()],
+          skipped: [String.t()]
+        }
+
   @doc """
   Runs maintenance for each table, one transaction per table.
 
@@ -67,6 +81,7 @@ defmodule EctoPartition do
       dropping partitions. Default `5000`. This keeps a long-running query on
       the table from making maintenance queue up and block other queries.
   """
+  @spec maintain(Ecto.Repo.t(), [keyword()], keyword()) :: [result()]
   def maintain(repo, tables, opts \\ []) do
     opts = Keyword.validate!(opts, now: nil, lock_timeout: 5_000)
     now = DateTime.shift_zone!(opts[:now] || DateTime.utc_now(), "Etc/UTC")
@@ -90,6 +105,7 @@ defmodule EctoPartition do
   for a `DEFAULT` partition (which also has `default: true`) and for
   `MINVALUE`/`MAXVALUE` bounds.
   """
+  @spec list(Ecto.Repo.t(), String.t() | atom()) :: [partition()]
   def list(repo, table) do
     # The bound literal has an offset only for timestamptz columns. Everything
     # else (timestamp, date) is read as UTC, which is how we write it.
