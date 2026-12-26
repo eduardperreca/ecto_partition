@@ -197,13 +197,16 @@ Creating any partition while a `DEFAULT` partition exists makes Postgres scan th
 - A transaction creates or drops at most 10 partitions, then commits and goes on in a new one. A first run that has to create hundreds of partitions (`interval: :day` with `backfill`) therefore does not hit `max_locks_per_transaction`. When `maintain/3` runs inside a migration, everything shares the migration's transaction, so keep the first partitions there few.
 - `lock_timeout` is set inside that transaction, so maintenance gives up instead of queueing behind a long query and blocking everything else on the table. A failed run is logged, emits a telemetry exception event and is tried again on the next tick. One failing table does not stop the others.
 
+## Converting an existing table
+
+There is no function for it, but [a guide](guides/converting-a-table.md) does it with two migrations: the old table becomes the first partition, without copying rows and with a few milliseconds of lock. The test suite runs the guide's code.
+
 ## Why not pg_partman?
 
 pg_partman is the standard tool and does much more. But it is an extension: on managed Postgres it is only there if your provider offers it, in the version they ship, and it needs `pg_cron` or its background worker to run on a schedule. Its configuration lives in database tables, away from your code. EctoPartition needs no extension and no superuser, only the right to create tables. It runs plain SQL from your app, and its configuration sits next to your repo and goes through the same pull requests.
 
 ## Not supported yet
 
-- Converting an existing, non-partitioned table.
 - List and hash partitioning, sub-partitioning, intervals other than day, week and month.
 - `DETACH PARTITION CONCURRENTLY` (detaching and dropping take a short `ACCESS EXCLUSIVE` lock on the parent).
 - Filling gaps in the past without `retention` (there is no window to fill).

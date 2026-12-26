@@ -20,7 +20,7 @@ defmodule EctoPartition.MixProject do
       ],
       docs: [
         main: "readme",
-        extras: ["README.md", "CHANGELOG.md"],
+        extras: ["README.md", "guides/converting-a-table.md", "CHANGELOG.md"],
         source_url: @source_url,
         source_ref: "v#{@version}"
       ]

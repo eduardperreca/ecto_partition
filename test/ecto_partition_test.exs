@@ -536,6 +536,52 @@ defmodule EctoPartitionTest do
     assert names() == ["events_p2026_12_02", "events_p2026_12_05", "events_p2026_12_06"]
   end
 
+  test "the guide for converting an existing table works" do
+    Repo.query!(
+      "CREATE TABLE events (id bigserial PRIMARY KEY, name text, inserted_at timestamp(0) NOT NULL)"
+    )
+
+    Repo.query!("CREATE INDEX events_inserted_at_index ON events (inserted_at)")
+
+    Repo.query!(
+      "INSERT INTO events (name, inserted_at) SELECT 'e', '2026-06-01'::timestamp + g * interval '1 hour' FROM generate_series(1, 1000) g"
+    )
+
+    # Compile the migrations exactly as they are written in the guide.
+    ~r/```elixir\n(.*?)```/s
+    |> Regex.scan(File.read!("guides/converting-a-table.md"), capture: :all_but_first)
+    |> Enum.each(fn [code] -> Code.compile_string(code) end)
+
+    Repo.query("DELETE FROM schema_migrations WHERE version IN (1001, 1002)")
+
+    assert :ok =
+             Ecto.Migrator.up(Repo, 1001, MyApp.Repo.Migrations.PrepareEventsForPartitioning,
+               log: false
+             )
+
+    assert :ok = Ecto.Migrator.up(Repo, 1002, MyApp.Repo.Migrations.PartitionEvents, log: false)
+
+    assert %{from: nil, to: ~U[2027-01-01 00:00:00.000000Z]} =
+             hd(EctoPartition.list(Repo, "events"))
+
+    assert %{rows: [[1000]]} = Repo.query!("SELECT count(*) FROM events")
+    Repo.query!("INSERT INTO events (name, inserted_at) VALUES ('new', '2026-12-30')")
+
+    # Indexes were reused, not duplicated.
+    assert %{rows: [[2]]} =
+             Repo.query!("SELECT count(*) FROM pg_index WHERE indrelid = 'events_old'::regclass")
+
+    # Retention can drop the old table later.
+    table = [table: "events", interval: :month, premake: 0, retention: {1, :month}]
+
+    assert [%{dropped: ["events_old" | _]}] =
+             EctoPartition.maintain(Repo, [table], now: ~U[2027-03-10 00:00:00Z])
+
+    Repo.query!("INSERT INTO events (name, inserted_at) VALUES ('later', '2027-03-11')")
+  after
+    Repo.query("DELETE FROM schema_migrations WHERE version IN (1001, 1002)")
+  end
+
   defmodule CreateEvents do
     use Ecto.Migration
 
