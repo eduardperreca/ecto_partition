@@ -1,0 +1,185 @@
+defmodule EctoPartitionTest do
+  use ExUnit.Case
+
+  alias EctoPartition.TestRepo, as: Repo
+
+  setup do
+    Repo.query!("DROP TABLE IF EXISTS events, events_p2026_01 CASCADE")
+    on_exit(fn -> Repo.query!("DROP TABLE IF EXISTS events, events_p2026_01 CASCADE") end)
+  end
+
+  defp create_events(type) do
+    Repo.query!("CREATE TABLE events (id bigint, at #{type} NOT NULL) PARTITION BY RANGE (at)")
+  end
+
+  defp names, do: Enum.map(EctoPartition.list(Repo, "events"), & &1.name)
+
+  test "monthly partitions on a timestamptz column" do
+    create_events("timestamptz")
+    table = [table: "events", column: :at, interval: :month, premake: 2]
+
+    assert [%{created: ["events_p2026_12", "events_p2027_01", "events_p2027_02"], dropped: []}] =
+             EctoPartition.maintain(Repo, [table], now: ~U[2026-12-26 10:00:00Z])
+
+    assert [
+             %{from: ~U[2026-12-01 00:00:00.000000Z], to: ~U[2027-01-01 00:00:00.000000Z]},
+             %{from: ~U[2027-01-01 00:00:00.000000Z], to: ~U[2027-02-01 00:00:00.000000Z]},
+             %{from: ~U[2027-02-01 00:00:00.000000Z], to: ~U[2027-03-01 00:00:00.000000Z]}
+           ] = EctoPartition.list(Repo, "events")
+
+    Repo.query!("INSERT INTO events VALUES (1, '2027-02-28 23:59:59+00')")
+  end
+
+  test "weekly partitions on a timestamp column use ISO weeks" do
+    create_events("timestamp")
+    table = [table: "events", interval: :week, premake: 2]
+    EctoPartition.maintain(Repo, [table], now: ~U[2026-12-26 10:00:00Z])
+
+    assert names() == ["events_p2026w52", "events_p2026w53", "events_p2027w01"]
+
+    assert %{from: ~U[2026-12-21 00:00:00.000000Z], to: ~U[2026-12-28 00:00:00.000000Z]} =
+             hd(EctoPartition.list(Repo, "events"))
+  end
+
+  test "daily partitions on a date column" do
+    create_events("date")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :day, premake: 1]],
+      now: ~U[2026-12-31 23:00:00Z]
+    )
+
+    assert [
+             %{name: "events_p2026_12_31", from: ~U[2026-12-31 00:00:00.000000Z]},
+             %{name: "events_p2027_01_01", to: ~U[2027-01-02 00:00:00.000000Z]}
+           ] = EctoPartition.list(Repo, "events")
+
+    Repo.query!("INSERT INTO events VALUES (1, '2027-01-01')")
+  end
+
+  test "retention drops partitions older than the cutoff" do
+    create_events("timestamptz")
+    table = [table: "events", interval: :month, premake: 2]
+    EctoPartition.maintain(Repo, [table], now: ~U[2026-01-10 00:00:00Z])
+
+    # Cutoff is 2026-03-10: January and February are entirely older than that.
+    table = Keyword.merge(table, premake: 0, retention: {3, :month})
+
+    assert [%{created: ["events_p2026_06"], dropped: ["events_p2026_01", "events_p2026_02"]}] =
+             EctoPartition.maintain(Repo, [table], now: ~U[2026-06-10 00:00:00Z])
+
+    assert names() == ["events_p2026_03", "events_p2026_06"]
+  end
+
+  test "retention_action: :detach keeps the table" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 0]],
+      now: ~U[2026-01-10 00:00:00Z]
+    )
+
+    table = [
+      table: "events",
+      interval: :month,
+      premake: 0,
+      retention: {1, :month},
+      retention_action: :detach
+    ]
+
+    assert [%{dropped: ["events_p2026_01"]}] =
+             EctoPartition.maintain(Repo, [table], now: ~U[2026-03-01 00:00:00Z])
+
+    assert names() == ["events_p2026_03"]
+    Repo.query!("SELECT 1 FROM events_p2026_01")
+  end
+
+  test "running twice changes nothing" do
+    create_events("timestamptz")
+    table = [table: "events", interval: :week, premake: 4, retention: {8, :week}]
+    now = ~U[2026-12-26 10:00:00Z]
+
+    EctoPartition.maintain(Repo, [table], now: now)
+    before = EctoPartition.list(Repo, "events")
+
+    assert [%{created: [], dropped: []}] = EctoPartition.maintain(Repo, [table], now: now)
+    assert EctoPartition.list(Repo, "events") == before
+  end
+
+  test "partitions created by hand are respected" do
+    create_events("timestamptz")
+
+    Repo.query!(
+      "CREATE TABLE q1 PARTITION OF events FOR VALUES FROM ('2027-01-01 00:00:00+00') TO ('2027-04-01 00:00:00+00')"
+    )
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 4]],
+      now: ~U[2026-12-26 10:00:00Z]
+    )
+
+    assert names() == ["events_p2026_12", "q1", "events_p2027_04"]
+  after
+    Repo.query!("DROP TABLE IF EXISTS q1")
+  end
+
+  test "concurrent runs create each partition once" do
+    create_events("timestamptz")
+    table = [table: "events", interval: :day, premake: 30]
+
+    results =
+      1..4
+      |> Enum.map(fn _ -> Task.async(fn -> EctoPartition.maintain(Repo, [table]) end) end)
+      |> Enum.flat_map(&Task.await/1)
+      |> Enum.flat_map(& &1.created)
+
+    assert length(results) == 31
+    assert length(names()) == 31
+  end
+
+  test "wrong :column raises" do
+    create_events("timestamptz")
+
+    assert_raise ArgumentError, ~r/expected RANGE \(inserted_at\)/, fn ->
+      EctoPartition.maintain(Repo, [[table: "events", column: :inserted_at, interval: :month]])
+    end
+  end
+
+  test "the supervised process runs maintenance at start" do
+    create_events("timestamptz")
+
+    pid =
+      start_supervised!(
+        {EctoPartition, repo: Repo, tables: [[table: "events", interval: :month, premake: 1]]}
+      )
+
+    :sys.get_state(pid)
+
+    assert length(names()) == 2
+  end
+
+  defmodule CreateEvents do
+    use Ecto.Migration
+
+    # The README example.
+    def change do
+      create table(:events, primary_key: false, options: "PARTITION BY RANGE (inserted_at)") do
+        add(:id, :bigserial, primary_key: true)
+        add(:name, :string, null: false)
+        add(:inserted_at, :utc_datetime_usec, primary_key: true)
+      end
+
+      flush()
+
+      EctoPartition.maintain(repo(), [
+        [table: "events", column: :inserted_at, interval: :month, premake: 3]
+      ])
+    end
+  end
+
+  test "partitions can be created in the migration that creates the table" do
+    Repo.query("DELETE FROM schema_migrations WHERE version = 1")
+    assert :ok = Ecto.Migrator.up(Repo, 1, CreateEvents, log: false)
+    assert length(names()) == 4
+    Repo.query!("INSERT INTO events (name, inserted_at) VALUES ('signup', now())")
+  after
+    Repo.query("DELETE FROM schema_migrations WHERE version = 1")
+  end
+end
