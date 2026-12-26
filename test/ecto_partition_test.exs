@@ -300,6 +300,37 @@ defmodule EctoPartitionTest do
                      %{table: "missing", kind: :error}}
   end
 
+  test "backfill fills gaps inside the retention window" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 0]],
+      now: ~U[2026-09-10 00:00:00Z]
+    )
+
+    # Cutoff is 2026-09-26, so September is kept, October and November are filled.
+    table = [
+      table: "events",
+      interval: :month,
+      premake: 1,
+      retention: {3, :month},
+      backfill: true
+    ]
+
+    assert [%{created: created, dropped: []}] =
+             EctoPartition.maintain(Repo, [table], now: ~U[2026-12-26 10:00:00Z])
+
+    assert created == ["events_p2026_10", "events_p2026_11", "events_p2026_12", "events_p2027_01"]
+
+    assert [%{created: [], dropped: []}] =
+             EctoPartition.maintain(Repo, [table], now: ~U[2026-12-26 10:00:00Z])
+  end
+
+  test "backfill needs retention" do
+    assert_raise ArgumentError, ~r/:backfill/, fn ->
+      EctoPartition.maintain(Repo, [[table: "events", interval: :month, backfill: true]])
+    end
+  end
+
   defmodule CreateEvents do
     use Ecto.Migration
 

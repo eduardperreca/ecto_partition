@@ -28,6 +28,9 @@ defmodule EctoPartition do
       is older than `now - n units` are removed. Default `nil` (keep everything).
     * `:retention_action` - `:drop` (default) or `:detach`. Detached partitions
       stay in the database as normal tables.
+    * `:backfill` - when `true`, also create missing partitions for past
+      periods inside the retention window, for rows that arrive late or after
+      an outage. Needs `:retention`. Default `false`.
 
   ## Process options
 
@@ -204,11 +207,22 @@ defmodule EctoPartition do
   end
 
   defp create_missing(repo, t, key, existing, now) do
-    first = period_start(DateTime.to_date(now), t.interval)
+    current = period_start(DateTime.to_date(now), t.interval)
+    last = Date.shift(current, [{t.interval, t.premake}])
+
+    # With backfill, start at the period holding the retention cutoff: its
+    # upper bound is after the cutoff, so retention will not drop it.
+    first =
+      if t.backfill,
+        do: period_start(DateTime.to_date(cutoff(t, now)), t.interval),
+        else: current
+
     default = Enum.find(existing, & &1.default)
 
     periods =
-      for from <- Enum.take(Stream.iterate(first, &next(&1, t.interval)), t.premake + 1),
+      for from <-
+            Stream.iterate(first, &next(&1, t.interval))
+            |> Enum.take_while(&(Date.compare(&1, last) != :gt)),
           to = next(from, t.interval),
           not Enum.any?(existing, &overlaps?(&1, midnight(from), midnight(to))),
           do: {from, to, partition_name(t.table, suffix(from, t.interval))}
@@ -291,8 +305,7 @@ defmodule EctoPartition do
   defp expire(_repo, %{retention: nil}, _existing, _now), do: []
 
   defp expire(repo, t, existing, now) do
-    {n, unit} = t.retention
-    cutoff = DateTime.shift(now, [{unit, -n}])
+    cutoff = cutoff(t, now)
 
     for %{name: name, to: %DateTime{} = to} <- existing, DateTime.compare(to, cutoff) != :gt do
       case t.retention_action do
@@ -308,6 +321,8 @@ defmodule EctoPartition do
       name
     end
   end
+
+  defp cutoff(%{retention: {n, unit}}, now), do: DateTime.shift(now, [{unit, -n}])
 
   # Partitions without both bounds (DEFAULT, MINVALUE, MAXVALUE) are skipped
   # here. If one of them really overlaps, Postgres rejects the CREATE.
@@ -347,7 +362,8 @@ defmodule EctoPartition do
         column: nil,
         premake: 3,
         retention: nil,
-        retention_action: :drop
+        retention_action: :drop,
+        backfill: false
       ])
       |> Map.new()
 
@@ -360,6 +376,11 @@ defmodule EctoPartition do
       match?(nil, t.retention) or
         match?({n, u} when is_integer(n) and n > 0 and u in @intervals, t.retention),
       ":retention must be nil or {n, :day | :week | :month} with n > 0"
+    )
+
+    check!(
+      t.backfill in [true, false] and not (t.backfill and t.retention == nil),
+      ":backfill must be a boolean and needs :retention"
     )
 
     %{t | table: to_string(t.table)}
