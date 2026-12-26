@@ -149,7 +149,8 @@ Creating any partition while a `DEFAULT` partition exists makes Postgres scan th
 ## How it works
 
 - Existing partitions and their bounds are read from the catalog (`pg_inherits` and `pg_get_expr(relpartbound)`), not from their names. No partition is created over a range that one you made by hand already covers. Retention does apply to them: a partition whose upper bound is past the cutoff is removed, whoever made it.
-- Each table is maintained in its own transaction holding `pg_advisory_xact_lock` on the table's oid, so every node of your app can run it at the same time.
+- Each table is maintained in transactions holding `pg_advisory_xact_lock` on the table's oid, so every node of your app can run it at the same time.
+- A transaction creates or drops at most 10 partitions, then commits and goes on in a new one. A first run that has to create hundreds of partitions (`interval: :day` with `backfill`) therefore does not hit `max_locks_per_transaction`. When `maintain/3` runs inside a migration, everything shares the migration's transaction, so keep the first partitions there few.
 - `lock_timeout` is set inside that transaction, so maintenance gives up instead of queueing behind a long query and blocking everything else on the table. A failed run is logged, emits a telemetry exception event and is tried again on the next tick. One failing table does not stop the others.
 
 ## Why not pg_partman?

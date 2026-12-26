@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 - 2026-12-26
+
+Fixed
+
+- A run that had to create or drop many partitions did it all in one transaction, which could exceed `max_locks_per_transaction` (for example `interval: :day` with `backfill` and a long retention). Changes are now made at most 10 per transaction, each transaction taking the advisory lock again.
+
 ## 0.2.0 - 2026-12-26
 
 Added
