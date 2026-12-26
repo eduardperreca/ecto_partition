@@ -270,6 +270,36 @@ defmodule EctoPartitionTest do
     assert log =~ "events_default has rows in [2027-01-01, 2027-02-01)"
   end
 
+  test "telemetry events" do
+    create_events("timestamptz")
+
+    ref =
+      :telemetry_test.attach_event_handlers(self(), [
+        [:ecto_partition, :maintain, :stop],
+        [:ecto_partition, :maintain, :exception]
+      ])
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 0]],
+      now: ~U[2026-12-26 10:00:00Z]
+    )
+
+    assert_received {[:ecto_partition, :maintain, :stop], ^ref, %{duration: _},
+                     %{
+                       repo: Repo,
+                       table: "events",
+                       created: ["events_p2026_12"],
+                       dropped: [],
+                       skipped: []
+                     }}
+
+    assert_raise Postgrex.Error, fn ->
+      EctoPartition.maintain(Repo, [[table: "missing", interval: :month]])
+    end
+
+    assert_received {[:ecto_partition, :maintain, :exception], ^ref, _,
+                     %{table: "missing", kind: :error}}
+  end
+
   defmodule CreateEvents do
     use Ecto.Migration
 

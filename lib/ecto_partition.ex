@@ -74,6 +74,16 @@ defmodule EctoPartition do
 
   Raises `ArgumentError` on bad options and `Postgrex.Error` on database errors.
 
+  ## Telemetry
+
+  Each table emits a `:telemetry.span/3` under `[:ecto_partition, :maintain]`:
+
+    * `[:ecto_partition, :maintain, :start]` with metadata `%{repo: repo, table: table}`
+    * `[:ecto_partition, :maintain, :stop]` with `:duration` and metadata that
+      adds `:created`, `:dropped` and `:skipped`
+    * `[:ecto_partition, :maintain, :exception]` with `:kind`, `:reason` and
+      `:stacktrace` in metadata
+
   ## Options
 
     * `:now` - the time to compute periods from. Default `DateTime.utc_now()`.
@@ -133,6 +143,15 @@ defmodule EctoPartition do
   end
 
   defp maintain_table(repo, t, now, lock_timeout) do
+    meta = %{repo: repo, table: t.table}
+
+    :telemetry.span([:ecto_partition, :maintain], meta, fn ->
+      result = run_transaction(repo, t, now, lock_timeout)
+      {result, Map.merge(meta, Map.take(result, [:created, :dropped, :skipped]))}
+    end)
+  end
+
+  defp run_transaction(repo, t, now, lock_timeout) do
     {:ok, result} =
       repo.transaction(fn ->
         # Keyed on the table's oid, so "events" and "public.events" share a lock.
