@@ -1,7 +1,11 @@
 defmodule EctoPartitionTest do
   use ExUnit.Case
 
+  import ExUnit.CaptureIO
+  import ExUnit.CaptureLog
+
   alias EctoPartition.TestRepo, as: Repo
+  alias Mix.Tasks.EctoPartition.Status
 
   @long "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   @cleanup ~s(DROP TABLE IF EXISTS events, events_p2026_01, plain, #{@long}, "my ""events""" CASCADE)
@@ -247,7 +251,7 @@ defmodule EctoPartitionTest do
       [table: "events", interval: :month, premake: 0]
     ]
 
-    ExUnit.CaptureLog.capture_log(fn ->
+    capture_log(fn ->
       pid = start_supervised!({EctoPartition, repo: Repo, tables: tables})
       :sys.get_state(pid)
     end)
@@ -262,7 +266,7 @@ defmodule EctoPartitionTest do
     table = [table: "events", interval: :month, premake: 2]
 
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
+      capture_log(fn ->
         assert [%{created: ["events_p2026_12", "events_p2027_02"], skipped: ["events_p2027_01"]}] =
                  EctoPartition.maintain(Repo, [table], now: ~U[2026-12-26 10:00:00Z])
       end)
@@ -329,6 +333,24 @@ defmodule EctoPartitionTest do
     assert_raise ArgumentError, ~r/:backfill/, fn ->
       EctoPartition.maintain(Repo, [[table: "events", interval: :month, backfill: true]])
     end
+  end
+
+  test "mix ecto_partition.status" do
+    create_events("timestamptz")
+    Repo.query!("CREATE TABLE events_default PARTITION OF events DEFAULT")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 1]],
+      now: ~U[2026-12-26 10:00:00Z]
+    )
+
+    output =
+      capture_io(fn ->
+        Status.run(["-r", inspect(Repo), "events"])
+      end)
+
+    assert output =~ "events (3 partitions, bounds in UTC)"
+    assert output =~ ~r/events_default\s+DEFAULT\s+\d+ \w+/
+    assert output =~ ~r/events_p2027_01\s+2027-01-01 00:00\s+2027-02-01 00:00\s+\d+ \w+/
   end
 
   defmodule CreateEvents do
