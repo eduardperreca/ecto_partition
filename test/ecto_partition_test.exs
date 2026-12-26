@@ -3,9 +3,12 @@ defmodule EctoPartitionTest do
 
   alias EctoPartition.TestRepo, as: Repo
 
+  @long "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  @cleanup ~s(DROP TABLE IF EXISTS events, events_p2026_01, plain, #{@long}, "my ""events""" CASCADE)
+
   setup do
-    Repo.query!("DROP TABLE IF EXISTS events, events_p2026_01 CASCADE")
-    on_exit(fn -> Repo.query!("DROP TABLE IF EXISTS events, events_p2026_01 CASCADE") end)
+    Repo.query!(@cleanup)
+    on_exit(fn -> Repo.query!(@cleanup) end)
   end
 
   defp create_events(type) do
@@ -153,6 +156,118 @@ defmodule EctoPartitionTest do
     :sys.get_state(pid)
 
     assert length(names()) == 2
+  end
+
+  test "names longer than 63 bytes are shortened without collisions" do
+    Repo.query!("CREATE TABLE #{@long} (at timestamptz NOT NULL) PARTITION BY RANGE (at)")
+    table = [table: @long, interval: :month, premake: 2]
+
+    [%{created: created}] = EctoPartition.maintain(Repo, [table], now: ~U[2026-12-26 10:00:00Z])
+
+    assert length(created) == 3
+    assert Enum.all?(created, &(byte_size(&1) <= 63))
+    assert Enum.map(EctoPartition.list(Repo, @long), & &1.name) == created
+  end
+
+  test "table names are quoted" do
+    Repo.query!(
+      ~s(CREATE TABLE "my ""events""" (at timestamptz NOT NULL\) PARTITION BY RANGE (at\))
+    )
+
+    table = [table: ~s(my "events"), interval: :month, premake: 0, retention: {1, :month}]
+    EctoPartition.maintain(Repo, [table], now: ~U[2026-11-26 10:00:00Z])
+
+    # Names are returned the way Postgres prints them, like list/2 does.
+    assert [%{created: [~s("my ""events""_p2027_01")], dropped: [~s("my ""events""_p2026_11")]}] =
+             EctoPartition.maintain(Repo, [table], now: ~U[2027-01-05 10:00:00Z])
+  end
+
+  test "the lock is per table, not per spelling of its name" do
+    create_events("timestamptz")
+
+    results =
+      ["events", "public.events", "events", "public.events"]
+      |> Enum.map(fn name ->
+        Task.async(fn ->
+          EctoPartition.maintain(Repo, [[table: name, interval: :day, premake: 30]])
+        end)
+      end)
+      |> Enum.flat_map(&Task.await/1)
+
+    assert results |> Enum.flat_map(& &1.created) |> length() == 31
+  end
+
+  test "now in another time zone is converted to UTC" do
+    create_events("timestamptz")
+
+    # 2027-01-01 08:00 in Tokyo is still 2026-12-31 in UTC.
+    tokyo = %DateTime{
+      year: 2027,
+      month: 1,
+      day: 1,
+      hour: 8,
+      minute: 0,
+      second: 0,
+      microsecond: {0, 0},
+      time_zone: "Asia/Tokyo",
+      zone_abbr: "JST",
+      utc_offset: 9 * 3600,
+      std_offset: 0
+    }
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 0]], now: tokyo)
+    assert names() == ["events_p2026_12"]
+  end
+
+  test "a table that is not partitioned raises ArgumentError" do
+    Repo.query!("CREATE TABLE plain (at timestamptz)")
+
+    assert_raise ArgumentError, ~r/plain is not a range-partitioned table/, fn ->
+      EctoPartition.maintain(Repo, [[table: "plain", interval: :month]])
+    end
+  end
+
+  test "lock_timeout does not leak into a surrounding transaction" do
+    create_events("timestamptz")
+
+    {:ok, value} =
+      Repo.transaction(fn ->
+        EctoPartition.maintain(Repo, [[table: "events", interval: :month]])
+        Repo.query!("SHOW lock_timeout").rows
+      end)
+
+    assert value == [["0"]]
+  end
+
+  test "the process keeps maintaining other tables when one fails" do
+    create_events("timestamptz")
+
+    tables = [
+      [table: "missing", interval: :month],
+      [table: "events", interval: :month, premake: 0]
+    ]
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      pid = start_supervised!({EctoPartition, repo: Repo, tables: tables})
+      :sys.get_state(pid)
+    end)
+
+    assert length(names()) == 1
+  end
+
+  test "a period with rows in the DEFAULT partition is skipped, the rest is done" do
+    create_events("timestamptz")
+    Repo.query!("CREATE TABLE events_default PARTITION OF events DEFAULT")
+    Repo.query!("INSERT INTO events VALUES (1, '2027-01-15 00:00:00+00')")
+    table = [table: "events", interval: :month, premake: 2]
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert [%{created: ["events_p2026_12", "events_p2027_02"], skipped: ["events_p2027_01"]}] =
+                 EctoPartition.maintain(Repo, [table], now: ~U[2026-12-26 10:00:00Z])
+      end)
+
+    assert log =~ "events_default has rows in [2027-01-01, 2027-02-01)"
   end
 
   defmodule CreateEvents do

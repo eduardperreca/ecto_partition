@@ -52,9 +52,11 @@ defmodule EctoPartition do
   Each transaction takes `pg_advisory_xact_lock` on the table name, so it is
   safe to run from several nodes at once. Returns what was done:
 
-      [%{table: "events", created: ["events_p2027_03"], dropped: ["events_p2025_11"]}]
+      [%{table: "events", created: ["events_p2027_03"], dropped: ["events_p2025_11"], skipped: []}]
 
   With `retention_action: :detach`, `dropped` lists the detached partitions.
+  `skipped` lists partitions that could not be created because the table's
+  `DEFAULT` partition has rows in their range (a warning is logged).
 
   Raises `ArgumentError` on bad options and `Postgrex.Error` on database errors.
 
@@ -67,7 +69,13 @@ defmodule EctoPartition do
   """
   def maintain(repo, tables, opts \\ []) do
     opts = Keyword.validate!(opts, now: nil, lock_timeout: 5_000)
-    now = opts[:now] || DateTime.utc_now()
+    now = DateTime.shift_zone!(opts[:now] || DateTime.utc_now(), "Etc/UTC")
+
+    check!(
+      is_integer(opts[:lock_timeout]) and opts[:lock_timeout] >= 0,
+      ":lock_timeout must be a non-negative integer"
+    )
+
     tables = Enum.map(tables, &normalize!/1)
     Enum.map(tables, &maintain_table(repo, &1, now, opts[:lock_timeout]))
   end
@@ -77,9 +85,10 @@ defmodule EctoPartition do
 
       [%{name: "events_p2026_12", from: ~U[2026-12-01 00:00:00.000000Z], to: ~U[2027-01-01 00:00:00.000000Z]}]
 
-  `name` is the partition as Postgres prints it (schema-qualified if it is not
-  on the search path). `from` and `to` are `nil` for a `DEFAULT` partition and
-  for `MINVALUE`/`MAXVALUE` bounds.
+  `name` is the partition as Postgres prints it: quoted if needed and
+  schema-qualified if it is not on the search path. `from` and `to` are `nil`
+  for a `DEFAULT` partition (which also has `default: true`) and for
+  `MINVALUE`/`MAXVALUE` bounds.
   """
   def list(repo, table) do
     # The bound literal has an offset only for timestamptz columns. Everything
@@ -87,6 +96,7 @@ defmodule EctoPartition do
     sql = ~S"""
     WITH p AS (
       SELECT c.oid::regclass::text AS name,
+             pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT' AS def,
              regexp_match(pg_get_expr(c.relpartbound, c.oid),
                           'FROM \(''([^'']+)''\) TO \(''([^'']+)''\)') AS b
       FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
@@ -96,67 +106,150 @@ defmodule EctoPartition do
            CASE WHEN b[1] ~ ' .*[+-]\d\d(:\d\d)*$' THEN b[1]::timestamptz
                 ELSE b[1]::timestamp AT TIME ZONE 'UTC' END,
            CASE WHEN b[2] ~ ' .*[+-]\d\d(:\d\d)*$' THEN b[2]::timestamptz
-                ELSE b[2]::timestamp AT TIME ZONE 'UTC' END
+                ELSE b[2]::timestamp AT TIME ZONE 'UTC' END,
+           def
     FROM p ORDER BY 2 NULLS FIRST, 1
     """
 
-    for [name, from, to] <- repo.query!(sql, [quote_name(to_string(table))]).rows do
-      %{name: name, from: from, to: to}
+    for [name, from, to, default] <- repo.query!(sql, [quote_name(to_string(table))]).rows do
+      %{name: name, from: from, to: to, default: default}
     end
   end
 
   defp maintain_table(repo, t, now, lock_timeout) do
     {:ok, result} =
       repo.transaction(fn ->
-        repo.query!("SELECT pg_advisory_xact_lock(hashtext('ecto_partition'), hashtext($1))", [
-          t.table
-        ])
+        # Keyed on the table's oid, so "events" and "public.events" share a lock.
+        # This also raises early if the table does not exist.
+        repo.query!(
+          "SELECT pg_advisory_xact_lock(hashtext('ecto_partition'), $1::text::regclass::oid::int)",
+          [quote_name(t.table)]
+        )
 
-        # Set after the advisory lock so waiting for another node is not limited.
-        repo.query!("SELECT set_config('lock_timeout', $1, true)", ["#{lock_timeout}ms"])
-        check_column!(repo, t)
+        key = partition_key!(repo, t)
         existing = list(repo, t.table)
 
-        %{
-          table: t.table,
-          created: create_missing(repo, t, existing, now),
-          dropped: expire(repo, t, existing, now)
-        }
+        # Set after the advisory lock so waiting for another node is not
+        # limited, and restored after so a surrounding transaction (such as a
+        # migration) keeps its own setting.
+        %{rows: [[old_timeout]]} = repo.query!("SHOW lock_timeout")
+        repo.query!("SELECT set_config('lock_timeout', $1, true)", ["#{lock_timeout}ms"])
+        {created, skipped} = create_missing(repo, t, key, existing, now)
+        dropped = expire(repo, t, existing, now)
+        repo.query!("SELECT set_config('lock_timeout', $1, true)", [old_timeout])
+
+        %{table: t.table, created: created, dropped: dropped, skipped: skipped}
       end)
 
     result
   end
 
-  defp check_column!(_repo, %{column: nil}), do: :ok
+  # Returns the partition key expression, e.g. "inserted_at".
+  defp partition_key!(repo, t) do
+    %{rows: rows} =
+      repo.query!(
+        "SELECT pg_get_partkeydef(partrelid) FROM pg_partitioned_table WHERE partrelid = $1::text::regclass",
+        [quote_name(t.table)]
+      )
 
-  defp check_column!(repo, t) do
-    expected = "RANGE (#{t.column})"
+    case rows do
+      [["RANGE (" <> rest]] ->
+        key = String.trim_trailing(rest, ")")
 
-    case repo.query!("SELECT pg_get_partkeydef($1::text::regclass)", [quote_name(t.table)]).rows do
-      [[^expected]] ->
-        :ok
+        if t.column && key != to_string(t.column) do
+          raise ArgumentError,
+                "ecto_partition: #{t.table} is partitioned by RANGE (#{key}), expected RANGE (#{t.column})"
+        end
 
-      [[other]] ->
-        raise ArgumentError,
-              "#{t.table} is partitioned by #{inspect(other)}, expected #{expected}"
+        key
+
+      _ ->
+        raise ArgumentError, "ecto_partition: #{t.table} is not a range-partitioned table"
     end
   end
 
-  defp create_missing(repo, t, existing, now) do
+  defp create_missing(repo, t, key, existing, now) do
     first = period_start(DateTime.to_date(now), t.interval)
+    default = Enum.find(existing, & &1.default)
 
-    for from <- Enum.take(Stream.iterate(first, &next(&1, t.interval)), t.premake + 1),
-        to = next(from, t.interval),
-        not Enum.any?(existing, &overlaps?(&1, midnight(from), midnight(to))) do
-      name = t.table <> "_p" <> suffix(from, t.interval)
+    periods =
+      for from <- Enum.take(Stream.iterate(first, &next(&1, t.interval)), t.premake + 1),
+          to = next(from, t.interval),
+          not Enum.any?(existing, &overlaps?(&1, midnight(from), midnight(to))),
+          do: {from, to, partition_name(t.table, suffix(from, t.interval))}
 
+    {created, skipped} =
+      Enum.split_with(periods, fn {from, to, name} ->
+        not default_has_rows?(repo, default, key, from, to, name)
+      end)
+
+    created =
+      for {from, to, name} <- created do
+        repo.query!("""
+        CREATE TABLE #{quote_name(name)} PARTITION OF #{quote_name(t.table)}
+        FOR VALUES FROM (#{literal(from)}) TO (#{literal(to)})
+        """)
+
+        Logger.info("ecto_partition: created #{name} [#{from}, #{to})")
+        name
+      end
+
+    {printed_names(repo, created), for({_, _, name} <- skipped, do: name)}
+  end
+
+  # Postgres refuses to create a partition for a range that has rows in the
+  # DEFAULT partition, and the error aborts the whole transaction. Check first
+  # and skip the period instead, so the other periods and retention still run.
+  defp default_has_rows?(_repo, nil, _key, _from, _to, _name), do: false
+
+  defp default_has_rows?(repo, default, key, from, to, name) do
+    %{rows: [[found]]} =
       repo.query!("""
-      CREATE TABLE #{quote_name(name)} PARTITION OF #{quote_name(t.table)}
-      FOR VALUES FROM ('#{from} 00:00:00+00') TO ('#{to} 00:00:00+00')
+      SELECT EXISTS (SELECT 1 FROM #{default.name}
+                     WHERE #{key} >= #{literal(from)} AND #{key} < #{literal(to)})
       """)
 
-      Logger.info("ecto_partition: created #{name} [#{from}, #{to})")
-      name
+    if found do
+      Logger.warning(
+        "ecto_partition: skipped #{name}: default partition #{default.name} has rows in [#{from}, #{to}). " <>
+          "Move them out of the default partition and the next run will create it."
+      )
+    end
+
+    found
+  end
+
+  defp literal(date), do: "'#{date} 00:00:00+00'"
+
+  defp printed_names(_repo, []), do: []
+
+  defp printed_names(repo, names) do
+    repo.query!(
+      "SELECT n::regclass::text FROM unnest($1::text[]) WITH ORDINALITY AS u(n, i) ORDER BY i",
+      [
+        Enum.map(names, &quote_name/1)
+      ]
+    ).rows
+    |> List.flatten()
+  end
+
+  # Postgres truncates identifiers to 63 bytes, which could give two periods
+  # the same name. Shorten the table part and add a hash of it instead.
+  defp partition_name(table, suffix) do
+    {schema, rel} =
+      case String.split(table, ".", parts: 2) do
+        [schema, rel] -> {schema <> ".", rel}
+        [rel] -> {"", rel}
+      end
+
+    tail = "_p" <> suffix
+
+    if byte_size(rel <> tail) <= 63 do
+      schema <> rel <> tail
+    else
+      hash = Base.encode16(<<:erlang.phash2(rel)::32>>, case: :lower)
+      short = rel |> binary_part(0, 63 - byte_size(tail) - 9) |> String.replace_invalid("")
+      schema <> short <> "_" <> hash <> tail
     end
   end
 
@@ -206,7 +299,7 @@ defmodule EctoPartition do
 
   defp quote_name(name) do
     name
-    |> String.split(".")
+    |> String.split(".", parts: 2)
     |> Enum.map_join(".", &~s("#{String.replace(&1, ~s("), ~s(""))}"))
   end
 
@@ -251,6 +344,7 @@ defmodule EctoPartition do
     opts = Keyword.validate!(opts, [:repo, :tables, every: :timer.hours(1), lock_timeout: 5_000])
     check!(is_atom(opts[:repo]) and opts[:repo] != nil, "missing :repo")
     check!(is_list(opts[:tables]), "missing :tables")
+    check!(is_integer(opts[:every]) and opts[:every] > 0, ":every must be a positive integer")
     # Validate now so a bad config fails at boot, not an hour later.
     Enum.each(opts[:tables], &normalize!/1)
     {:ok, Map.new(opts), {:continue, :maintain}}
@@ -261,12 +355,19 @@ defmodule EctoPartition do
 
   @impl true
   def handle_info(:maintain, state), do: {:noreply, run(state)}
+  def handle_info(_other, state), do: {:noreply, state}
 
   defp run(state) do
-    try do
-      maintain(state.repo, state.tables, lock_timeout: state.lock_timeout)
-    rescue
-      e -> Logger.error("ecto_partition: maintenance failed: " <> Exception.message(e))
+    # One table at a time, so a broken table does not stop the others.
+    for table <- state.tables do
+      try do
+        maintain(state.repo, [table], lock_timeout: state.lock_timeout)
+      rescue
+        e ->
+          Logger.error(
+            "ecto_partition: maintenance of #{table[:table]} failed: " <> Exception.message(e)
+          )
+      end
     end
 
     Process.send_after(self(), :maintain, state.every)
