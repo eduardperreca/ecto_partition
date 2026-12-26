@@ -94,7 +94,7 @@ Per table:
 | Option | Default | |
 |---|---|---|
 | `table` | required | Parent table, optionally schema-qualified (`"audit.events"`). |
-| `interval` | required | `:day`, `:week` (ISO weeks, Monday to Monday) or `:month`. |
+| `interval` | required | `:day`, `:week` (ISO weeks, Monday to Monday), `:month`, or `{:integer, size}` for an integer key. See [Integer ranges](#integer-ranges). |
 | `column` | `nil` | If set, maintenance raises unless the table is `PARTITION BY RANGE (column)`. |
 | `premake` | `3` | Periods to create after the current one. |
 | `retention` | `nil` | `{n, :day \| :week \| :month}`. Partitions whose upper bound is older than `now - n` are removed. |
@@ -105,6 +105,16 @@ Per table:
 For the process: `repo`, `tables`, `every` (ms, default one hour), `lock_timeout` (ms, default 5000, 0 for none), `name`. To run two of them, give each an `id` with `Supervisor.child_spec/2`.
 
 Partitions are named `events_p2026_12`, `events_p2026w52` and `events_p2026_12_26`. Names that would go over Postgres's 63-byte limit get a shortened table part and a hash. Bounds are UTC midnights, so a `:day` partition holds one UTC day. They work for `timestamptz`, `timestamp` (stored as UTC, as Ecto does) and `date` columns, and for a key that is an expression on one of them.
+
+## Integer ranges
+
+Tables keyed by a growing integer can be partitioned by it instead:
+
+```elixir
+[table: "events", column: :id, interval: {:integer, 1_000_000}, premake: 2]
+```
+
+This creates `events_p0` for ids 0 to 999999, `events_p1000000` and so on. The current range is the one holding the largest id (`SELECT max(id)`, fast with the primary key index), and `premake` ranges are kept ahead of it. Retention is time-based, so it is not available for integer ranges.
 
 ## Using Oban or another scheduler
 

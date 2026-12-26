@@ -20,7 +20,11 @@ defmodule EctoPartition do
 
     * `:table` - the partitioned parent table, optionally schema-qualified
       (`"audit.events"`). Required.
-    * `:interval` - `:day`, `:week` (ISO weeks, starting Monday) or `:month`. Required.
+    * `:interval` - `:day`, `:week` (ISO weeks, starting Monday) or `:month`
+      for time columns, or `{:integer, size}` for an integer column such as
+      `id`. Integer ranges are `size` wide and start at multiples of it; the
+      current range is the one holding the largest key, and `:premake` ranges
+      are created after it. Integer ranges take no `:retention`. Required.
     * `:column` - the partition key column. Optional. When given, maintenance
       raises if the table is not `PARTITION BY RANGE (column)`.
     * `:premake` - how many periods after the current one to create. Default `3`.
@@ -57,8 +61,8 @@ defmodule EctoPartition do
 
   @type partition :: %{
           name: String.t(),
-          from: DateTime.t() | nil,
-          to: DateTime.t() | nil,
+          from: DateTime.t() | integer() | nil,
+          to: DateTime.t() | integer() | nil,
           default: boolean()
         }
 
@@ -132,7 +136,7 @@ defmodule EctoPartition do
   """
   @spec list(Ecto.Repo.t(), String.t() | atom()) :: [partition()]
   def list(repo, table) do
-    # The bound literal has an offset only for timestamptz columns. Everything
+    # Integer bounds are digits. The time literal has an offset only for timestamptz columns. Everything
     # else (timestamp, date) is read as UTC, which is how we write it.
     sql = ~S"""
     WITH p AS (
@@ -144,16 +148,21 @@ defmodule EctoPartition do
       WHERE i.inhparent = $1::text::regclass
     )
     SELECT name,
-           CASE WHEN b[1] ~ ' .*[+-]\d\d(:\d\d)*$' THEN b[1]::timestamptz
+           CASE WHEN b[1] ~ '^-?\d+$' THEN NULL
+                WHEN b[1] ~ ' .*[+-]\d\d(:\d\d)*$' THEN b[1]::timestamptz
                 ELSE b[1]::timestamp AT TIME ZONE 'UTC' END,
-           CASE WHEN b[2] ~ ' .*[+-]\d\d(:\d\d)*$' THEN b[2]::timestamptz
+           CASE WHEN b[2] ~ '^-?\d+$' THEN NULL
+                WHEN b[2] ~ ' .*[+-]\d\d(:\d\d)*$' THEN b[2]::timestamptz
                 ELSE b[2]::timestamp AT TIME ZONE 'UTC' END,
+           CASE WHEN b[1] ~ '^-?\d+$' THEN b[1]::bigint END,
+           CASE WHEN b[2] ~ '^-?\d+$' THEN b[2]::bigint END,
            def
-    FROM p ORDER BY 2 NULLS FIRST, 1
+    FROM p ORDER BY 2 NULLS FIRST, 4 NULLS FIRST, 1
     """
 
-    for [name, from, to, default] <- repo.query!(sql, [quote_name(to_string(table))]).rows do
-      %{name: name, from: from, to: to, default: default}
+    for [name, from, to, int_from, int_to, default] <-
+          repo.query!(sql, [quote_name(to_string(table))]).rows do
+      %{name: name, from: from || int_from, to: to || int_to, default: default}
     end
   end
 
@@ -244,24 +253,15 @@ defmodule EctoPartition do
   end
 
   defp create_missing(repo, t, key, existing, now, budget, skipped_before) do
-    current = period_start(DateTime.to_date(now), t.interval)
-    last = Date.shift(current, [{t.interval, t.premake}])
-
-    # With backfill, start at the period holding the retention cutoff: its
-    # upper bound is after the cutoff, so retention will not drop it.
-    first =
-      if t.backfill,
-        do: period_start(DateTime.to_date(cutoff(t, now)), t.interval),
-        else: current
-
+    {first, last} = first_and_last(repo, t, key, now)
     default = Enum.find(existing, & &1.default)
 
     periods =
       for from <-
             Stream.iterate(first, &next(&1, t.interval))
-            |> Enum.take_while(&(Date.compare(&1, last) != :gt)),
+            |> Enum.take_while(&(not before?(bound(last), bound(&1)))),
           to = next(from, t.interval),
-          not Enum.any?(existing, &overlaps?(&1, midnight(from), midnight(to))),
+          not Enum.any?(existing, &overlaps?(&1, bound(from), bound(to))),
           name = partition_name(t.table, suffix(from, t.interval)),
           name not in skipped_before,
           do: {from, to, name}
@@ -295,6 +295,25 @@ defmodule EctoPartition do
     {printed_names(repo, created), Enum.reverse(skipped)}
   end
 
+  # Integer ranges follow the data: the current range is the one holding the
+  # largest key. An index on the key (the primary key has one) keeps max fast.
+  defp first_and_last(repo, %{interval: {:integer, size}} = t, key, _now) do
+    %{rows: [[max]]} = repo.query!("SELECT max(#{key}) FROM #{quote_name(t.table)}")
+    current = Integer.floor_div(max || 0, size) * size
+    {current, current + t.premake * size}
+  end
+
+  defp first_and_last(_repo, t, _key, now) do
+    current = period_start(DateTime.to_date(now), t.interval)
+    last = Date.shift(current, [{t.interval, t.premake}])
+
+    # With backfill, start at the period holding the retention cutoff: its
+    # upper bound is after the cutoff, so retention will not drop it.
+    if t.backfill,
+      do: {period_start(DateTime.to_date(cutoff(t, now)), t.interval), last},
+      else: {current, last}
+  end
+
   # Postgres refuses to create a partition for a range that has rows in the
   # DEFAULT partition, and the error aborts the whole transaction. Check first
   # and skip the period instead, so the other periods and retention still run.
@@ -317,6 +336,7 @@ defmodule EctoPartition do
     found
   end
 
+  defp literal(int) when is_integer(int), do: Integer.to_string(int)
   defp literal(date), do: "'#{date} 00:00:00+00'"
 
   defp printed_names(_repo, []), do: []
@@ -408,16 +428,25 @@ defmodule EctoPartition do
   defp overlaps?(%{default: true}, _from, _to), do: false
 
   defp overlaps?(%{from: a, to: b}, from, to),
-    do: (a == nil or DateTime.before?(a, to)) and (b == nil or DateTime.after?(b, from))
+    do: (a == nil or before?(a, to)) and (b == nil or before?(from, b))
+
+  defp before?(%DateTime{} = a, %DateTime{} = b), do: DateTime.before?(a, b)
+  defp before?(a, b) when is_integer(a) and is_integer(b), do: a < b
+
+  defp before?(_, _),
+    do: raise(ArgumentError, "ecto_partition: :interval does not match the partition key type")
+
+  defp bound(int) when is_integer(int), do: int
+  defp bound(date), do: DateTime.new!(date, ~T[00:00:00])
 
   defp period_start(date, :day), do: date
   defp period_start(date, :week), do: Date.beginning_of_week(date, :monday)
   defp period_start(date, :month), do: Date.beginning_of_month(date)
 
+  defp next(int, {:integer, size}), do: int + size
   defp next(date, interval), do: Date.shift(date, [{interval, 1}])
 
-  defp midnight(date), do: DateTime.new!(date, ~T[00:00:00])
-
+  defp suffix(int, {:integer, _size}), do: Integer.to_string(int)
   defp suffix(date, :day), do: Calendar.strftime(date, "%Y_%m_%d")
   defp suffix(date, :month), do: Calendar.strftime(date, "%Y_%m")
 
@@ -448,7 +477,17 @@ defmodule EctoPartition do
       |> Map.new()
 
     check!(t.table != nil, "missing :table")
-    check!(t.interval in @intervals, ":interval must be one of #{inspect(@intervals)}")
+
+    check!(
+      t.interval in @intervals or match?({:integer, n} when is_integer(n) and n > 0, t.interval),
+      ":interval must be :day, :week, :month or {:integer, size}"
+    )
+
+    check!(
+      not match?({:integer, _}, t.interval) or (t.retention == nil and not t.backfill),
+      ":retention and :backfill need a time interval"
+    )
+
     check!(is_integer(t.premake) and t.premake >= 0, ":premake must be a non-negative integer")
     check!(t.retention_action in [:drop, :detach], ":retention_action must be :drop or :detach")
 

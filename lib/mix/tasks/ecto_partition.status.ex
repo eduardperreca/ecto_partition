@@ -61,8 +61,13 @@ defmodule Mix.Tasks.EctoPartition.Status do
   defp bound(%{default: true}, :from), do: "DEFAULT"
   defp bound(%{default: true}, :to), do: ""
 
-  defp bound(p, key),
-    do: if(d = Map.fetch!(p, key), do: Calendar.strftime(d, "%Y-%m-%d %H:%M"), else: "unbounded")
+  defp bound(p, key) do
+    case Map.fetch!(p, key) do
+      nil -> "unbounded"
+      int when is_integer(int) -> Integer.to_string(int)
+      datetime -> Calendar.strftime(datetime, "%Y-%m-%d %H:%M")
+    end
+  end
 
   defp align([]), do: []
 

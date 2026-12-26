@@ -63,6 +63,30 @@ defmodule EctoPartitionTest do
     Repo.query!("INSERT INTO events VALUES (1, '2027-01-01')")
   end
 
+  test "integer ranges follow the largest key" do
+    Repo.query!("CREATE TABLE events (id bigint NOT NULL) PARTITION BY RANGE (id)")
+    table = [table: "events", column: :id, interval: {:integer, 1000}, premake: 2]
+
+    assert [%{created: ["events_p0", "events_p1000", "events_p2000"]}] =
+             EctoPartition.maintain(Repo, [table])
+
+    assert %{from: 0, to: 1000, default: false} = hd(EctoPartition.list(Repo, "events"))
+
+    Repo.query!("INSERT INTO events VALUES (2500)")
+    assert [%{created: ["events_p3000", "events_p4000"]}] = EctoPartition.maintain(Repo, [table])
+
+    output = capture_io(fn -> Status.run(["-r", inspect(Repo), "events"]) end)
+    assert output =~ ~r/events_p3000\s+3000\s+4000/
+  end
+
+  test "integer ranges do not take retention" do
+    assert_raise ArgumentError, ~r/need a time interval/, fn ->
+      EctoPartition.maintain(Repo, [
+        [table: "events", interval: {:integer, 10}, retention: {1, :day}]
+      ])
+    end
+  end
+
   test "retention drops partitions older than the cutoff" do
     create_events("timestamptz")
     table = [table: "events", interval: :month, premake: 2]
