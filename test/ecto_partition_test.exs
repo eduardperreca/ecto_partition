@@ -638,6 +638,15 @@ defmodule EctoPartitionTest do
              EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 0]])
   end
 
+  test "waiting for another node gives up after a while" do
+    create_events("timestamptz")
+    hold("SELECT pg_advisory_xact_lock(hashtext('ecto_partition'), 'events'::regclass::oid::int)")
+
+    assert_raise Postgrex.Error, ~r/lock timeout/, fn ->
+      EctoPartition.maintain(Repo, [[table: "events", interval: :month]], lock_wait: 100)
+    end
+  end
+
   test "a concurrent detach waiting for queries is not cut off by the repo's timeout" do
     create_events("timestamptz")
 

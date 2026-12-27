@@ -13,7 +13,7 @@ Changed
 
 Fixed
 
-- Maintenance ran under the repo's query timeout (15 s by default), so a node waiting for another node's advisory lock could fail with a `DBConnection` timeout. `lock_timeout` now bounds the lock waits and the repo's timeout does not apply.
+- Each maintenance transaction ran under the repo's query timeout (15 s by default), so a `before_drop` archive of a large partition, or a batch of changes waiting for table locks, failed with a `DBConnection` timeout and disconnected. The repo's timeout no longer applies. Waiting for another node's advisory lock gives up after 15 s with a lock timeout error instead, and the next run tries again.
 
 ## 0.3.0 - 2026-12-26
 
