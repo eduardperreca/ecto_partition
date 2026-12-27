@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+Added
+
+- `retention_action: :detach_concurrently` detaches expired partitions with `DETACH PARTITION ... CONCURRENTLY` (Postgres 14 or later), so queries on the table are not blocked. A detach left pending by an interrupted run is finished with `FINALIZE` on the next run. It raises on older Postgres, on tables with a `DEFAULT` partition and inside a transaction.
+- `EctoPartition.split_default/4` moves the rows of one period out of the `DEFAULT` partition into a new partition, in one transaction, and returns how many rows moved. It replaces the SQL in the README.
+
+Changed
+
+- The warning for a period skipped because of rows in the `DEFAULT` partition points to `split_default`.
+
 ## 0.3.0 - 2026-12-26
 
 Added

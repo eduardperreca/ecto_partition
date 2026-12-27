@@ -113,7 +113,7 @@ Per table:
 | `column` | `nil` | If set, maintenance raises unless the table is `PARTITION BY RANGE (column)`. |
 | `premake` | `3` | Periods to create after the current one. |
 | `retention` | `nil` | `{n, :day \| :week \| :month}`. Partitions whose upper bound is older than `now - n` are removed. |
-| `retention_action` | `:drop` | `:drop` or `:detach` (keeps the data as a standalone table). |
+| `retention_action` | `:drop` | `:drop`, `:detach` (keeps the data as a standalone table) or `:detach_concurrently`. See [Detaching without blocking](#detaching-without-blocking). |
 | `before_drop` | `nil` | `fn repo, partition -> ... end` or `{mod, fun, args}`, called before a partition is dropped or detached. Return `:ok` to go ahead; anything else keeps it. See [Archiving](#archiving-before-dropping). |
 | `backfill` | `false` | Also create missing partitions for past periods inside the retention window, for late rows or after an outage. Needs `retention`. |
 
@@ -168,7 +168,23 @@ end
  before_drop: {MyApp.PartitionArchive, :save, ["/var/archive"]}]
 ```
 
-To upload to S3 instead, stream the same rows into your S3 client's multipart upload. If the hook returns anything but `:ok`, the partition is kept, an error is logged and the partition is listed under `skipped`; the next run tries again. If it raises, the run for that table fails and nothing in that batch is dropped.
+To upload to S3 instead, stream the same rows into your S3 client's multipart upload. If the hook returns anything but `:ok`, the partition is kept, an error is logged and the partition is listed under `skipped`; the next run tries again. If it raises, the run for that table fails and nothing in that batch is dropped. With `retention_action: :detach_concurrently` the hook runs in a transaction of its own, just before the detach.
+
+## Detaching without blocking
+
+`:drop` and `:detach` take an `ACCESS EXCLUSIVE` lock on the parent table for a moment: they wait for running queries on the table, and new queries wait behind them. On Postgres 14 or later, `retention_action: :detach_concurrently` uses `DETACH PARTITION ... CONCURRENTLY` instead, which takes a `SHARE UPDATE EXCLUSIVE` lock and lets reads and writes go on:
+
+```elixir
+[table: "events", interval: :month, retention: {3, :month}, retention_action: :detach_concurrently]
+```
+
+Detached partitions stay in the database as plain tables; drop them when you no longer need them. The limits:
+
+- It raises on Postgres 13 or older, and on a table with a `DEFAULT` partition, which Postgres does not allow.
+- It can't run in a transaction, so `maintain/3` raises when called inside one, such as a migration, and there is something to detach.
+- It runs after the partitions are created, on one connection that holds the table's advisory lock at session level, so other nodes still wait for it.
+- It waits, up to `lock_timeout`, for every transaction that is using the table. If it runs out of time or is interrupted, Postgres leaves the partition "detach pending" (new queries no longer see it), and the next run finishes it with `DETACH PARTITION ... FINALIZE` without calling `before_drop` again.
+- `FINALIZE` also waits for older transactions, including another node's maintenance that is waiting for the advisory lock. Postgres reports that as a deadlock after `deadlock_timeout` (one second by default) and cancels one of the two; the next run tries again.
 
 ## Telemetry
 
@@ -190,25 +206,21 @@ end
 
 ## DEFAULT partitions
 
-If the table has a `DEFAULT` partition, Postgres will not create a partition for a range that has rows in it. EctoPartition checks first: it skips that period, logs a warning, lists it under `skipped` and carries on with the other periods and retention. To fix it, move the rows out in one transaction, and the next run creates the partition:
+If the table has a `DEFAULT` partition, Postgres will not create a partition for a range that has rows in it. EctoPartition checks first: it skips that period, logs a warning, lists it under `skipped` and carries on with the other periods and retention. To fix it, move that period's rows into a new partition:
 
-```sql
-BEGIN;
-CREATE TEMP TABLE moving ON COMMIT DROP AS
-  SELECT * FROM events_default WHERE inserted_at >= '2027-01-01 00:00:00+00' AND inserted_at < '2027-02-01 00:00:00+00';
-DELETE FROM events_default WHERE inserted_at >= '2027-01-01 00:00:00+00' AND inserted_at < '2027-02-01 00:00:00+00';
-CREATE TABLE events_p2027_01 PARTITION OF events
-  FOR VALUES FROM ('2027-01-01 00:00:00+00') TO ('2027-02-01 00:00:00+00');
-INSERT INTO events SELECT * FROM moving;
-COMMIT;
+```elixir
+EctoPartition.split_default(MyApp.Repo, [table: "events", interval: :month], ~D[2027-01-01])
+#=> 1520
 ```
+
+It takes the same table options as `maintain/3`, names the partition the way maintenance would and returns how many rows moved. It runs in one transaction: it deletes the rows from the default partition into a temporary table, creates the partition and inserts them back. Creating the partition scans the whole default partition and holds an `ACCESS EXCLUSIVE` lock on the table until the transaction commits, so with a large default partition run it when the table is quiet.
 
 Creating any partition while a `DEFAULT` partition exists makes Postgres scan the default partition, so keep it small or don't have one.
 
 ## How it works
 
 - Existing partitions and their bounds are read from the catalog (`pg_inherits` and `pg_get_expr(relpartbound)`), not from their names. No partition is created over a range that one you made by hand already covers. Retention does apply to them: a partition whose upper bound is past the cutoff is removed, whoever made it.
-- Each table is maintained in transactions holding `pg_advisory_xact_lock` on the table's oid, so every node of your app can run it at the same time.
+- Each table is maintained in transactions holding `pg_advisory_xact_lock` on the table's oid, so every node of your app can run it at the same time. `:detach_concurrently` and `split_default/4` take the same lock.
 - A transaction creates or drops at most 10 partitions, then commits and goes on in a new one. A first run that has to create hundreds of partitions (`interval: :day` with `backfill`) therefore does not hit `max_locks_per_transaction`. When `maintain/3` runs inside a migration, everything shares the migration's transaction, so keep the first partitions there few.
 - `lock_timeout` is set inside that transaction, so maintenance gives up instead of queueing behind a long query and blocking everything else on the table. A failed run is logged, emits a telemetry exception event and is tried again on the next tick. One failing table does not stop the others.
 
@@ -223,7 +235,6 @@ pg_partman is the standard tool and does much more. But it is an extension: on m
 ## Not supported yet
 
 - List and hash partitioning, sub-partitioning, and time intervals other than day, week and month ([yearly is open](https://github.com/eduardperreca/ecto_partition/issues/4)).
-- `DETACH PARTITION CONCURRENTLY` (detaching and dropping take a short `ACCESS EXCLUSIVE` lock on the parent).
 - Filling gaps in the past without `retention` (there is no window to fill).
 
 ## Contributing
