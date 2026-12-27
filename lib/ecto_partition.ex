@@ -198,32 +198,42 @@ defmodule EctoPartition do
   defp run_transaction(repo, t, now, opts, skipped_before) do
     {:ok, result} =
       repo.transaction(fn ->
-        # Keyed on the table's oid, so "events" and "public.events" share a lock.
-        # This also raises early if the table does not exist.
-        repo.query!(
-          "SELECT pg_advisory_xact_lock(hashtext('ecto_partition'), $1::text::regclass::oid::int)",
-          [quote_name(t.table)]
-        )
-
+        lock!(repo, t, "pg_advisory_xact_lock")
         key = partition_key!(repo, t)
         existing = list(repo, t.table)
 
-        # Set after the advisory lock so waiting for another node is not
-        # limited, and restored after so a surrounding transaction (such as a
-        # migration) keeps its own setting.
-        %{rows: [[old_timeout]]} = repo.query!("SHOW lock_timeout")
-        repo.query!("SELECT set_config('lock_timeout', $1, true)", ["#{opts[:lock_timeout]}ms"])
-        budget = opts[:batch_size]
-        {created, skipped} = create_missing(repo, t, key, existing, now, budget, skipped_before)
+        with_lock_timeout(repo, opts[:lock_timeout], fn ->
+          budget = opts[:batch_size]
+          {created, skipped} = create_missing(repo, t, key, existing, now, budget, skipped_before)
 
-        {dropped, kept} =
-          expire(repo, t, existing, now, budget - length(created), skipped_before)
+          {dropped, kept} =
+            expire(repo, t, existing, now, budget - length(created), skipped_before)
 
-        repo.query!("SELECT set_config('lock_timeout', $1, true)", [old_timeout])
-
-        %{created: created, dropped: dropped, skipped: skipped ++ kept, kept: kept}
+          %{created: created, dropped: dropped, skipped: skipped ++ kept, kept: kept}
+        end)
       end)
 
+    result
+  end
+
+  # Keyed on the table's oid, so "events" and "public.events" share a lock.
+  # This also raises early if the table does not exist. Transaction-level and
+  # session-level locks on the same key exclude each other.
+  defp lock!(repo, t, fun) do
+    repo.query!(
+      "SELECT #{fun}(hashtext('ecto_partition'), $1::text::regclass::oid::int)",
+      [quote_name(t.table)]
+    )
+  end
+
+  # Set inside the transaction after the advisory lock, so waiting for another
+  # node is not limited, and restored after so a surrounding transaction (such
+  # as a migration) keeps its own setting.
+  defp with_lock_timeout(repo, ms, fun) do
+    %{rows: [[old]]} = repo.query!("SHOW lock_timeout")
+    repo.query!("SELECT set_config('lock_timeout', $1, true)", ["#{ms}ms"])
+    result = fun.()
+    repo.query!("SELECT set_config('lock_timeout', $1, true)", [old])
     result
   end
 
@@ -374,14 +384,10 @@ defmodule EctoPartition do
   defp expire(_repo, %{retention: nil}, _existing, _now, _budget, _skipped_before), do: {[], []}
 
   defp expire(repo, t, existing, now, budget, skipped_before) do
-    cutoff = cutoff(t, now)
-
     expired =
-      existing
-      |> Enum.filter(fn p ->
-        match?(%DateTime{}, p.to) and DateTime.compare(p.to, cutoff) != :gt and
-          p.name not in skipped_before
-      end)
+      t
+      |> expired(existing, now)
+      |> Enum.reject(&(&1.name in skipped_before))
       |> Enum.take(budget)
 
     {dropped, kept} = Enum.split_with(expired, &before_drop(t.before_drop, repo, &1))
@@ -399,6 +405,16 @@ defmodule EctoPartition do
     end
 
     {Enum.map(dropped, & &1.name), Enum.map(kept, & &1.name)}
+  end
+
+  # Partitions whose data is all older than the retention cutoff.
+  defp expired(t, existing, now) do
+    cutoff = cutoff(t, now)
+
+    Enum.filter(
+      existing,
+      &(match?(%DateTime{}, &1.to) and DateTime.compare(&1.to, cutoff) != :gt)
+    )
   end
 
   # Runs in the maintenance transaction, so the hook can read the partition
