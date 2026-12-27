@@ -724,6 +724,21 @@ defmodule EctoPartitionTest do
              EctoPartition.maintain(Repo, [table], now: ~U[2026-03-01 00:00:00Z], lock_wait: 100)
   end
 
+  test ":timeout defaults to five minutes or the repo's timeout if longer" do
+    config = Application.fetch_env!(:ecto_partition, Repo)
+    on_exit(fn -> Application.put_env(:ecto_partition, Repo, config) end)
+
+    for {repo_timeout, expected} <- [
+          {nil, :timer.minutes(5)},
+          {15_000, :timer.minutes(5)},
+          {:timer.hours(1), :timer.hours(1)},
+          {:infinity, :infinity}
+        ] do
+      Application.put_env(:ecto_partition, Repo, Keyword.put(config, :timeout, repo_timeout))
+      assert EctoPartition.default_timeout(Repo) == expected
+    end
+  end
+
   test "a concurrent detach waiting for queries is not cut off by the repo's timeout" do
     create_events("timestamptz")
 
