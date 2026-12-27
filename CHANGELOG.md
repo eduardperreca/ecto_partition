@@ -5,7 +5,7 @@
 Added
 
 - `:timeout` option for `maintain/3` and the process: how long one maintenance transaction may hold its connection. Default five minutes.
-- `retention_action: :detach_concurrently` detaches expired partitions with `DETACH PARTITION ... CONCURRENTLY` (Postgres 14 or later), so queries on the table are not blocked. A detach left pending by an interrupted run is finished with `FINALIZE` on the next run. It raises on older Postgres, on tables with a `DEFAULT` partition and inside a transaction, and needs a direct or session-pooled connection.
+- `retention_action: :detach_concurrently` detaches expired partitions with `DETACH PARTITION ... CONCURRENTLY` (Postgres 14 or later), so queries on the table are not blocked. A detach left pending by an interrupted run is finished with `FINALIZE` on the next run, whatever the `retention_action`. It raises on older Postgres, on tables with a `DEFAULT` partition and inside a transaction, and needs a direct or session-pooled connection.
 - `EctoPartition.split_default/4` moves the rows of one period out of the `DEFAULT` partition into a new partition, in one transaction, and returns how many rows moved. It replaces the SQL in the README. It refuses tables that another table has a foreign key to, or that have triggers, because moving the rows would fire them.
 
 Changed

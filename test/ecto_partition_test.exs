@@ -272,6 +272,37 @@ defmodule EctoPartitionTest do
     Repo.query!("DROP TABLE IF EXISTS events_p2026_04")
   end
 
+  test "a pending detach is finished with retention_action: :detach too" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 2]],
+      now: ~U[2026-01-10 00:00:00Z]
+    )
+
+    hold("SELECT count(*) FROM events")
+
+    Repo.checkout(fn ->
+      Repo.query!("SET lock_timeout = '100ms'")
+
+      assert {:error, _} =
+               Repo.query("ALTER TABLE events DETACH PARTITION events_p2026_01 CONCURRENTLY")
+
+      Repo.query!("RESET lock_timeout")
+    end)
+
+    assert pending() == [["events_p2026_01"]]
+    table = [table: "events", interval: :month, retention: {1, :month}, retention_action: :detach]
+
+    assert [%{created: ["events_p2026_04", "events_p2026_05"], dropped: ["events_p2026_01"]}] =
+             EctoPartition.maintain(Repo, [Keyword.put(table, :premake, 2)],
+               now: ~U[2026-03-01 00:00:00Z]
+             )
+
+    assert pending() == []
+  after
+    Repo.query!("DROP TABLE IF EXISTS events_p2026_01")
+  end
+
   test "concurrent runs detach each partition once" do
     create_events("timestamptz")
 
