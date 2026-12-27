@@ -188,6 +188,30 @@ defmodule EctoPartitionTest do
     Repo.query!("DROP TABLE IF EXISTS events_p2026_01")
   end
 
+  test "the concurrent detach releases its lock when the table is renamed meanwhile" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 2]],
+      now: ~U[2026-01-10 00:00:00Z]
+    )
+
+    hook = fn repo, _p -> repo.query!("ALTER TABLE events RENAME TO events_renamed") && :ok end
+
+    assert_raise Postgrex.Error, ~r/relation "events" does not exist/, fn ->
+      EctoPartition.maintain(Repo, [detach_concurrently(before_drop: hook)],
+        now: ~U[2026-03-01 00:00:00Z]
+      )
+    end
+
+    assert %{rows: [[0]]} =
+             Repo.query!(
+               "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database " <>
+                 "WHERE locktype = 'advisory' AND datname = current_database()"
+             )
+  after
+    Repo.query!("DROP TABLE IF EXISTS events_renamed CASCADE")
+  end
+
   test "an interrupted concurrent detach is finished by the next run" do
     create_events("timestamptz")
 

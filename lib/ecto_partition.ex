@@ -630,17 +630,39 @@ defmodule EctoPartition do
   end
 
   defp detach_locked(repo, t, now, opts) do
-    %{rows: [[old_timeout]]} = repo.query!("SHOW lock_timeout")
-    set_timeout = &repo.query!("SELECT set_config('lock_timeout', $1, false)", [&1])
+    %{rows: [[old_timeout, oid]]} =
+      repo.query!(
+        "SELECT current_setting('lock_timeout'), $1::text::regclass::oid::int",
+        [quote_name(t.table)]
+      )
+
+    repo.query!("SELECT pg_advisory_lock(hashtext('ecto_partition'), $1)", [oid])
 
     try do
-      lock!(repo, t, "pg_advisory_lock")
-      set_timeout.("#{opts[:lock_timeout]}ms")
+      repo.query!("SELECT set_config('lock_timeout', $1, false)", ["#{opts[:lock_timeout]}ms"])
       detach_all(repo, t, now)
     after
-      lock!(repo, t, "pg_advisory_unlock")
-      set_timeout.(old_timeout)
+      release(repo, oid, old_timeout)
     end
+  end
+
+  # By oid, so it works even if the table was renamed or dropped meanwhile.
+  # If it fails anyway, the session is ended, so neither the lock nor the
+  # setting stays on a pooled connection. It never raises, so an exception
+  # from the detach is the one that reaches the caller.
+  defp release(repo, oid, old_timeout) do
+    repo.query!(
+      "SELECT pg_advisory_unlock(hashtext('ecto_partition'), $1), set_config('lock_timeout', $2, false)",
+      [oid, old_timeout]
+    )
+  rescue
+    e ->
+      Logger.error(
+        "ecto_partition: could not release the advisory lock, closing the connection: " <>
+          Exception.message(e)
+      )
+
+      repo.query("SELECT pg_terminate_backend(pg_backend_pid())")
   end
 
   defp detach_all(repo, t, now) do
