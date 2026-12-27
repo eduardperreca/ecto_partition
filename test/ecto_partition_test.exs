@@ -296,6 +296,26 @@ defmodule EctoPartitionTest do
     Repo.query!("DROP TABLE IF EXISTS events_p2026_04")
   end
 
+  test "with :drop a pending partition is archived before it is dropped" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 2]],
+      now: ~U[2026-01-10 00:00:00Z]
+    )
+
+    leave_pending("events_p2026_01")
+    parent = self()
+    hook = fn _repo, p -> send(parent, {:archived, p.name}) && :ok end
+    table = [table: "events", interval: :month, retention: {1, :month}, before_drop: hook]
+
+    assert [%{dropped: ["events_p2026_01"]}] =
+             EctoPartition.maintain(Repo, [table], now: ~U[2026-03-01 00:00:00Z])
+
+    assert_received {:archived, "events_p2026_01"}
+    refute_received {:archived, _}
+    assert {:error, _} = Repo.query("SELECT 1 FROM events_p2026_01")
+  end
+
   test "a FINALIZE that has to wait does not stop new partitions" do
     create_events("timestamptz")
 

@@ -727,11 +727,13 @@ defmodule EctoPartition do
   defp finish_pending(_repo, %{retention: nil}, _now, _opts), do: []
 
   defp finish_pending(repo, t, now, opts) do
-    expired = Enum.map(expired(t, list(repo, t.table), now), & &1.name)
+    expired = expired(t, list(repo, t.table), now)
 
     Enum.flat_map(pending(repo, t), fn name ->
+      p = Enum.find(expired, &(&1.name == name))
+
       cond do
-        name not in expired ->
+        p == nil ->
           Logger.warning(
             "ecto_partition: #{name} is detach pending but not expired, so it is left alone. " <>
               "Finish it with ALTER TABLE #{t.table} DETACH PARTITION #{name} FINALIZE"
@@ -744,15 +746,15 @@ defmodule EctoPartition do
           []
 
         true ->
-          finalize(repo, t, name, opts)
+          finalize(repo, t, p, opts)
       end
     end)
   end
 
-  defp finalize(repo, t, name, opts) do
+  defp finalize(repo, t, p, opts) do
     {:ok, finished} =
       repo.transaction(
-        fn -> finalize_locked(repo, t, name, opts) end,
+        fn -> finalize_locked(repo, t, p, opts) end,
         Keyword.take(opts, [:timeout])
       )
 
@@ -760,29 +762,38 @@ defmodule EctoPartition do
   rescue
     e in Postgrex.Error ->
       Logger.warning(
-        "ecto_partition: could not finish detaching #{name}, the next run tries again: " <>
+        "ecto_partition: could not finish detaching #{p.name}, the next run tries again: " <>
           Exception.message(e)
       )
 
       []
   end
 
-  defp finalize_locked(repo, t, name, opts) do
+  # With :drop the partition is dropped after FINALIZE, so before_drop runs
+  # first, as for any dropped partition: whoever started the detach may not
+  # have archived it.
+  defp finalize_locked(repo, t, %{name: name} = p, opts) do
     lock!(repo, t, "pg_advisory_xact_lock")
+    drop? = t.retention_action == :drop
 
-    # Another node may have finished it meanwhile.
-    if name in pending(repo, t) do
-      finalize = "ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} FINALIZE"
-      drop = if t.retention_action == :drop, do: ["DROP TABLE #{name}"], else: []
+    cond do
+      # Another node may have finished it meanwhile.
+      name not in pending(repo, t) ->
+        []
 
-      with_lock_timeout(repo, opts[:lock_timeout], fn ->
-        Enum.each([finalize | drop], &repo.query!/1)
-      end)
+      drop? and not before_drop(t.before_drop, repo, p) ->
+        []
 
-      Logger.info("ecto_partition: finished detaching #{name}")
-      [name]
-    else
-      []
+      true ->
+        finalize = "ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} FINALIZE"
+        drop = if drop?, do: ["DROP TABLE #{name}"], else: []
+
+        with_lock_timeout(repo, opts[:lock_timeout], fn ->
+          Enum.each([finalize | drop], &repo.query!/1)
+        end)
+
+        Logger.info("ecto_partition: finished detaching #{name}")
+        [name]
     end
   end
 
