@@ -319,8 +319,15 @@ defmodule EctoPartition do
 
     :telemetry.span([:ecto_partition, :maintain], meta, fn ->
       result = run_batches(repo, t, now, opts, acc)
+      finished = finish_pending(repo, t, now, opts)
       {dropped, kept} = detach_concurrently(repo, t, now, opts)
-      result = %{result | dropped: result.dropped ++ dropped, skipped: result.skipped ++ kept}
+
+      result = %{
+        result
+        | dropped: result.dropped ++ finished ++ dropped,
+          skipped: result.skipped ++ kept
+      }
+
       {result, Map.merge(meta, Map.take(result, [:created, :dropped, :skipped]))}
     end)
   end
@@ -354,7 +361,6 @@ defmodule EctoPartition do
           key = partition_key!(repo, t)
 
           with_lock_timeout(repo, opts[:lock_timeout], fn ->
-            finished = finish_pending(repo, t)
             existing = list(repo, t.table)
             budget = opts[:batch_size]
 
@@ -364,12 +370,7 @@ defmodule EctoPartition do
             {dropped, kept} =
               expire(repo, t, existing, now, budget - length(created), skipped_before)
 
-            %{
-              created: created,
-              dropped: finished ++ dropped,
-              skipped: skipped ++ kept,
-              kept: kept
-            }
+            %{created: created, dropped: dropped, skipped: skipped ++ kept, kept: kept}
           end)
         end,
         Keyword.take(opts, [:timeout])
@@ -550,10 +551,13 @@ defmodule EctoPartition do
     do: {[], []}
 
   defp expire(repo, t, existing, now, budget, skipped_before) do
+    # A detach pending partition is finished by finish_pending/4 instead.
+    skip = skipped_before ++ pending(repo, t)
+
     expired =
       t
       |> expired(existing, now)
-      |> Enum.reject(&(&1.name in skipped_before))
+      |> Enum.reject(&(&1.name in skip))
       |> Enum.take(budget)
 
     {dropped, kept} = Enum.split_with(expired, &before_drop(t.before_drop, repo, &1))
@@ -640,6 +644,22 @@ defmodule EctoPartition do
   end
 
   defp detach_all(repo, t, now) do
+    # Postgres allows one pending detach per table. Read after the lock, so a
+    # detach another node left pending meanwhile is seen.
+    case pending(repo, t) do
+      [] ->
+        detach_expired(repo, t, now)
+
+      [name | _] ->
+        Logger.warning(
+          "ecto_partition: not detaching partitions of #{t.table} while #{name} is detach pending"
+        )
+
+        {[], []}
+    end
+  end
+
+  defp detach_expired(repo, t, now) do
     # One partition at a time, hook then detach, so a failed detach does not
     # leave later partitions archived but attached, to be archived again. The
     # hook runs in a transaction of its own, so it can use Repo.stream.
@@ -660,28 +680,86 @@ defmodule EctoPartition do
     {Enum.map(detach, & &1.name), Enum.map(kept, & &1.name)}
   end
 
-  # An interrupted DETACH CONCURRENTLY leaves the partition "detach pending":
-  # a plain DETACH of it fails, and no other partition can be detached
-  # concurrently, so every run finishes them first, whatever the
-  # retention_action and the partition's bounds. FINALIZE can run in this
-  # transaction. inhdetachpending is read through jsonb because Postgres
-  # before 14 has no such column (and no pending partitions).
-  # ponytail: FINALIZE waits for every transaction with an older snapshot,
-  # including another node's maintenance waiting for the advisory lock.
-  # Postgres reports that as a deadlock after deadlock_timeout and cancels
-  # one of the two; the next run tries again.
-  defp finish_pending(repo, t) do
-    %{rows: rows} =
-      repo.query!(
-        "SELECT inhrelid::regclass::text FROM pg_inherits i " <>
-          "WHERE inhparent = $1::text::regclass AND (to_jsonb(i) ->> 'inhdetachpending')::boolean",
-        [quote_name(t.table)]
+  # inhdetachpending is read through jsonb because Postgres before 14 has no
+  # such column (and no pending partitions).
+  defp pending(repo, t) do
+    repo.query!(
+      "SELECT inhrelid::regclass::text FROM pg_inherits i " <>
+        "WHERE inhparent = $1::text::regclass AND (to_jsonb(i) ->> 'inhdetachpending')::boolean",
+      [quote_name(t.table)]
+    ).rows
+    |> List.flatten()
+  end
+
+  # An interrupted DETACH ... CONCURRENTLY leaves its partition "detach
+  # pending": Postgres refuses to detach it again, or to start another
+  # concurrent detach on the table. Batches skip it, and this finishes it
+  # with FINALIZE if it is expired. One that is not was detached by someone
+  # else, so it is left alone. It runs after the batches in a transaction of
+  # its own: FINALIZE waits for every older snapshot in the database, and
+  # when that runs out of lock_timeout it only logs, the next run tries again.
+  # ponytail: that wait includes another node's maintenance waiting for the
+  # advisory lock; Postgres reports a deadlock after deadlock_timeout and
+  # cancels one of the two, which then retries on its next run.
+  defp finish_pending(_repo, %{retention: nil}, _now, _opts), do: []
+
+  defp finish_pending(repo, t, now, opts) do
+    expired = Enum.map(expired(t, list(repo, t.table), now), & &1.name)
+
+    Enum.flat_map(pending(repo, t), fn name ->
+      cond do
+        name not in expired ->
+          Logger.warning(
+            "ecto_partition: #{name} is detach pending but not expired, so it is left alone. " <>
+              "Finish it with ALTER TABLE #{t.table} DETACH PARTITION #{name} FINALIZE"
+          )
+
+          []
+
+        # A failed FINALIZE would abort the surrounding transaction.
+        repo.in_transaction?() ->
+          []
+
+        true ->
+          finalize(repo, t, name, opts)
+      end
+    end)
+  end
+
+  defp finalize(repo, t, name, opts) do
+    {:ok, finished} =
+      repo.transaction(
+        fn -> finalize_locked(repo, t, name, opts) end,
+        Keyword.take(opts, [:timeout])
       )
 
-    for [name] <- rows do
-      repo.query!("ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} FINALIZE")
+    finished
+  rescue
+    e in Postgrex.Error ->
+      Logger.warning(
+        "ecto_partition: could not finish detaching #{name}, the next run tries again: " <>
+          Exception.message(e)
+      )
+
+      []
+  end
+
+  defp finalize_locked(repo, t, name, opts) do
+    lock!(repo, t, "pg_advisory_xact_lock")
+
+    # Another node may have finished it meanwhile.
+    if name in pending(repo, t) do
+      finalize = "ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} FINALIZE"
+      drop = if t.retention_action == :drop, do: ["DROP TABLE #{name}"], else: []
+
+      with_lock_timeout(repo, opts[:lock_timeout], fn ->
+        Enum.each([finalize | drop], &repo.query!/1)
+      end)
+
       Logger.info("ecto_partition: finished detaching #{name}")
-      name
+      [name]
+    else
+      []
     end
   end
 
