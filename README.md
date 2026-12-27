@@ -213,7 +213,9 @@ EctoPartition.split_default(MyApp.Repo, [table: "events", interval: :month], ~D[
 #=> 1520
 ```
 
-It takes the same table options as `maintain/3`, names the partition the way maintenance would and returns how many rows moved. It runs in one transaction: it deletes the rows from the default partition into a temporary table, creates the partition and inserts them back. Creating the partition scans the whole default partition and holds an `ACCESS EXCLUSIVE` lock on the table until the transaction commits, so with a large default partition run it when the table is quiet.
+It takes the same table options as `maintain/3`, names the partition the way maintenance would and returns how many rows moved. It runs in one transaction: it deletes the rows from the default partition into a temporary table, creates the partition and inserts them back. Creating the partition scans the whole default partition and holds an `ACCESS EXCLUSIVE` lock on the table until the transaction commits, so with a large default partition run it when the table is quiet. The repo's query timeout does not apply to it.
+
+Moving rows is a `DELETE` and an `INSERT`, so it would fire foreign key actions and triggers: an `ON DELETE CASCADE` from another table would delete the rows that reference the moved ones. Postgres has no way around that without superuser, so `split_default` raises if another table has a foreign key to the table or the table has triggers. Move those rows by hand, or don't keep a `DEFAULT` partition.
 
 Creating any partition while a `DEFAULT` partition exists makes Postgres scan the default partition, so keep it small or don't have one.
 
@@ -223,6 +225,7 @@ Creating any partition while a `DEFAULT` partition exists makes Postgres scan th
 - Each table is maintained in transactions holding `pg_advisory_xact_lock` on the table's oid, so every node of your app can run it at the same time. `:detach_concurrently` and `split_default/4` take the same lock.
 - A transaction creates or drops at most 10 partitions, then commits and goes on in a new one. A first run that has to create hundreds of partitions (`interval: :day` with `backfill`) therefore does not hit `max_locks_per_transaction`. When `maintain/3` runs inside a migration, everything shares the migration's transaction, so keep the first partitions there few.
 - `lock_timeout` is set inside that transaction, so maintenance gives up instead of queueing behind a long query and blocking everything else on the table. A failed run is logged, emits a telemetry exception event and is tried again on the next tick. One failing table does not stop the others.
+- The repo's query timeout does not apply to maintenance, since waiting for another node can take a while; `lock_timeout` bounds the waits for table locks.
 
 ## Converting an existing table
 
