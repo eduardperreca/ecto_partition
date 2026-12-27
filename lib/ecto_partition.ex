@@ -632,17 +632,18 @@ defmodule EctoPartition do
     # One checkout per partition, so each gets the whole :timeout (or the
     # repo's), like each batch gets its own transaction. Its wait for queries
     # using the table is bounded by lock_timeout.
-    Enum.reduce_while(expired, {[], []}, fn %{name: name}, {detached, kept} = acc ->
-      case repo.checkout(
-             fn -> detach_locked(repo, t, name, now, opts) end,
-             Keyword.take(opts, [:timeout])
-           ) do
-        :detached -> {:cont, {detached ++ [name], kept}}
-        :kept -> {:cont, {detached, kept ++ [name]}}
-        :gone -> {:cont, acc}
-        :pending -> {:halt, acc}
-      end
-    end)
+    Enum.reduce_while(expired, {[], []}, &detach_checkout(repo, t, &1.name, now, opts, &2))
+  end
+
+  defp detach_checkout(repo, t, name, now, opts, {detached, kept} = acc) do
+    fun = fn -> detach_locked(repo, t, name, now, opts) end
+
+    case repo.checkout(fun, Keyword.take(opts, [:timeout])) do
+      :detached -> {:cont, {detached ++ [name], kept}}
+      :kept -> {:cont, {detached, kept ++ [name]}}
+      :gone -> {:cont, acc}
+      :pending -> {:halt, acc}
+    end
   end
 
   defp detach_locked(repo, t, name, now, opts) do
