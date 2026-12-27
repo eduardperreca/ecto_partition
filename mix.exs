@@ -1,7 +1,7 @@
 defmodule EctoPartition.MixProject do
   use Mix.Project
 
-  @version "0.4.0"
+  @version "0.4.1"
   @source_url "https://github.com/eduardperreca/ecto_partition"
 
   def project do
@@ -19,8 +19,17 @@ defmodule EctoPartition.MixProject do
         links: %{"GitHub" => @source_url, "Changelog" => @source_url <> "/blob/main/CHANGELOG.md"}
       ],
       docs: [
-        main: "readme",
-        extras: ["README.md", "guides/converting-a-table.md", "CHANGELOG.md"],
+        main: "EctoPartition",
+        extras: [
+          "README.md",
+          "guides/getting_started.md",
+          "guides/designing_a_table.md",
+          "guides/retention.md",
+          "guides/production.md",
+          "guides/converting-a-table.md",
+          "CHANGELOG.md"
+        ],
+        groups_for_extras: [Guides: ~r"guides/"],
         source_url: @source_url,
         source_ref: "v#{@version}"
       ]
