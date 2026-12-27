@@ -16,6 +16,16 @@ defmodule EctoPartition do
 
   Or call `maintain/3` yourself, for example from an Oban cron job.
 
+  New here? Start with [Getting started](getting_started.md).
+
+  ## Public API
+
+    * `maintain/3` - create and remove partitions now
+    * `list/2` - the partitions of a table, with their bounds
+    * `split_default/4` - move rows out of a `DEFAULT` partition
+    * `mix ecto_partition.gen.migration` - generate a partitioned table
+    * `mix ecto_partition.status` - print partitions and sizes
+
   ## Table options
 
     * `:table` - the partitioned parent table, optionally schema-qualified
@@ -77,6 +87,10 @@ defmodule EctoPartition do
 
   @intervals [:day, :week, :month]
 
+  @typedoc """
+  A partition. `:from` is included and `:to` is not. They are `DateTime`s, or integers
+  for integer ranges.
+  """
   @type partition :: %{
           name: String.t(),
           from: DateTime.t() | integer() | nil,
@@ -84,6 +98,7 @@ defmodule EctoPartition do
           default: boolean()
         }
 
+  @typedoc "What `maintain/3` did to one table. The lists hold partition names."
   @type result :: %{
           table: String.t(),
           created: [String.t()],
