@@ -129,7 +129,8 @@ defmodule EctoPartition do
       the table from making maintenance queue up and block other queries.
     * `:timeout` - milliseconds one maintenance transaction may hold its
       connection, waiting for another node and `:before_drop` included, or
-      the whole `:detach_concurrently` step. Default: the repo's `:timeout`.
+      the `:detach_concurrently` of one partition. Default: the repo's
+      `:timeout`.
       Raise it for a `:before_drop` that archives large partitions. When it
       runs out, the connection is closed, which ends the transaction and
       frees the advisory lock, and the run raises. A hook stuck in Elixir
@@ -594,8 +595,8 @@ defmodule EctoPartition do
   # ponytail: session state (advisory lock, lock_timeout) across statements,
   # so this breaks behind transaction pooling; documented, not detected.
   # DETACH ... CONCURRENTLY can't run in a transaction block, so it runs after
-  # the batches, without a transaction, on one connection that holds the
-  # advisory lock at session level. Other nodes' maintenance transactions wait
+  # the batches, without a transaction, each partition on a connection that
+  # holds the advisory lock at session level. Other nodes' maintenance transactions wait
   # for it as usual: DETACH CONCURRENTLY only waits for transactions that hold
   # a lock on the parent, and a transaction waiting for the advisory lock
   # holds none.
@@ -621,22 +622,30 @@ defmodule EctoPartition do
 
     # Pending ones are finished by finish_pending/4, not here.
     pending = pending(repo, t)
+    expired = Enum.reject(expired(t, existing, now), &(&1.name in pending))
 
-    if Enum.reject(expired(t, existing, now), &(&1.name in pending)) == [] do
-      {[], []}
-    else
-      check!(
-        not repo.in_transaction?(),
-        "retention_action: :detach_concurrently can't detach partitions inside a transaction"
-      )
+    check!(
+      expired == [] or not repo.in_transaction?(),
+      "retention_action: :detach_concurrently can't detach partitions inside a transaction"
+    )
 
-      # :timeout (or the repo's) bounds the whole step; each detach's wait for
-      # queries using the table is bounded by lock_timeout.
-      repo.checkout(fn -> detach_locked(repo, t, now, opts) end, Keyword.take(opts, [:timeout]))
-    end
+    # One checkout per partition, so each gets the whole :timeout (or the
+    # repo's), like each batch gets its own transaction. Its wait for queries
+    # using the table is bounded by lock_timeout.
+    Enum.reduce_while(expired, {[], []}, fn %{name: name}, {detached, kept} = acc ->
+      case repo.checkout(
+             fn -> detach_locked(repo, t, name, now, opts) end,
+             Keyword.take(opts, [:timeout])
+           ) do
+        :detached -> {:cont, {detached ++ [name], kept}}
+        :kept -> {:cont, {detached, kept ++ [name]}}
+        :gone -> {:cont, acc}
+        :pending -> {:halt, acc}
+      end
+    end)
   end
 
-  defp detach_locked(repo, t, now, opts) do
+  defp detach_locked(repo, t, name, now, opts) do
     %{rows: [[old_timeout, oid]]} =
       repo.query!(
         "SELECT current_setting('lock_timeout'), $1::text::regclass::oid::int",
@@ -647,7 +656,7 @@ defmodule EctoPartition do
 
     try do
       repo.query!("SELECT set_config('lock_timeout', $1, false)", ["#{opts[:lock_timeout]}ms"])
-      detach_all(repo, t, now)
+      detach_one(repo, t, name, now)
     after
       release(repo, oid, old_timeout)
     end
@@ -672,41 +681,34 @@ defmodule EctoPartition do
       repo.query("SELECT pg_terminate_backend(pg_backend_pid())")
   end
 
-  defp detach_all(repo, t, now) do
-    # Postgres allows one pending detach per table. Read after the lock, so a
-    # detach another node left pending meanwhile is seen.
-    case pending(repo, t) do
-      [] ->
-        detach_expired(repo, t, now)
+  # Read after the lock: another node may have detached the partition, or
+  # left a detach pending (Postgres allows one per table). The hook runs in a
+  # transaction of its own, so it can use Repo.stream, and right before the
+  # detach, so a failed detach does not leave other partitions archived but
+  # attached.
+  defp detach_one(repo, t, name, now) do
+    p = Enum.find(expired(t, list(repo, t.table), now), &(&1.name == name))
+    pending = pending(repo, t)
 
-      [name | _] ->
+    cond do
+      pending != [] ->
         Logger.warning(
-          "ecto_partition: not detaching partitions of #{t.table} while #{name} is detach pending"
+          "ecto_partition: not detaching partitions of #{t.table} while #{hd(pending)} is detach pending"
         )
 
-        {[], []}
+        :pending
+
+      p == nil ->
+        :gone
+
+      repo.transaction(fn -> before_drop(t.before_drop, repo, p) end) == {:ok, true} ->
+        repo.query!("ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} CONCURRENTLY")
+        Logger.info("ecto_partition: detached #{name} (upper bound #{p.to})")
+        :detached
+
+      true ->
+        :kept
     end
-  end
-
-  defp detach_expired(repo, t, now) do
-    # One partition at a time, hook then detach, so a failed detach does not
-    # leave later partitions archived but attached, to be archived again. The
-    # hook runs in a transaction of its own, so it can use Repo.stream.
-    {detach, kept} =
-      t
-      |> expired(list(repo, t.table), now)
-      |> Enum.split_with(fn %{name: name, to: to} = p ->
-        ok? = repo.transaction(fn -> before_drop(t.before_drop, repo, p) end) == {:ok, true}
-
-        if ok? do
-          repo.query!("ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} CONCURRENTLY")
-          Logger.info("ecto_partition: detached #{name} (upper bound #{to})")
-        end
-
-        ok?
-      end)
-
-    {Enum.map(detach, & &1.name), Enum.map(kept, & &1.name)}
   end
 
   # inhdetachpending is read through jsonb because Postgres before 14 has no

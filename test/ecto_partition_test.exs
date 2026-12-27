@@ -829,6 +829,25 @@ defmodule EctoPartitionTest do
     Repo.query!("DROP TABLE IF EXISTS events_p2026_01")
   end
 
+  test "with :detach_concurrently each partition gets the whole :timeout" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 3]],
+      now: ~U[2026-01-10 00:00:00Z]
+    )
+
+    # One partition fits in the timeout, the three together do not.
+    hook = fn _repo, _p -> Process.sleep(300) end
+
+    assert [%{dropped: ["events_p2026_01", "events_p2026_02", "events_p2026_03"]}] =
+             EctoPartition.maintain(Repo, [detach_concurrently(before_drop: hook)],
+               now: ~U[2026-05-01 00:00:00Z],
+               timeout: 600
+             )
+  after
+    Repo.query!("DROP TABLE IF EXISTS events_p2026_01, events_p2026_02, events_p2026_03")
+  end
+
   test ":timeout covers split_default waiting for queries" do
     create_events("timestamptz")
     Repo.query!("CREATE TABLE events_default PARTITION OF events DEFAULT")
