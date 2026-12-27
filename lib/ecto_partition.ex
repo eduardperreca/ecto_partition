@@ -30,13 +30,23 @@ defmodule EctoPartition do
     * `:premake` - how many periods after the current one to create. Default `3`.
     * `:retention` - `{n, :day | :week | :month}`. Partitions whose upper bound
       is older than `now - n units` are removed. Default `nil` (keep everything).
-    * `:retention_action` - `:drop` (default) or `:detach`. Detached partitions
-      stay in the database as normal tables.
+    * `:retention_action` - `:drop` (default), `:detach` or
+      `:detach_concurrently`. Detached partitions stay in the database as
+      normal tables. `:detach_concurrently` uses
+      `DETACH PARTITION ... CONCURRENTLY`, which does not block queries on
+      the table. It needs Postgres 14 or later and a table without a
+      `DEFAULT` partition, and raises otherwise. It runs after the other
+      changes, outside a transaction, holding the advisory lock at session
+      level, and raises if called inside a transaction with partitions to
+      detach. If it is interrupted, the partition is left "detach pending" and
+      the next run finishes it with `DETACH PARTITION ... FINALIZE`.
     * `:before_drop` - called as `fun.(repo, partition)` or
       `apply(mod, fun, [repo, partition | args])` before a partition is
-      dropped or detached, inside the maintenance transaction. Return `:ok`
-      to go ahead. Anything else keeps the partition, logs an error and lists
-      it under `skipped`. Use it to archive the rows first. If the hook
+      dropped or detached, inside the maintenance transaction (with
+      `:detach_concurrently`, in a transaction of its own just before the
+      detach, and not again for a pending detach). Return `:ok` to go ahead.
+      Anything else keeps the partition, logs an error and lists it under
+      `skipped`. Use it to archive the rows first. If the hook
       raises, or a query in it fails, the run for that table fails.
     * `:backfill` - when `true`, also create missing partitions for past
       periods inside the retention window, for rows that arrive late or after
@@ -85,7 +95,8 @@ defmodule EctoPartition do
 
       [%{table: "events", created: ["events_p2027_03"], dropped: ["events_p2025_11"], skipped: []}]
 
-  With `retention_action: :detach`, `dropped` lists the detached partitions.
+  With `retention_action: :detach` or `:detach_concurrently`, `dropped` lists
+  the detached partitions.
   `skipped` lists partitions that could not be created because the table's
   `DEFAULT` partition has rows in their range (a warning is logged), and
   partitions kept because `:before_drop` did not return `:ok`.
@@ -172,6 +183,8 @@ defmodule EctoPartition do
 
     :telemetry.span([:ecto_partition, :maintain], meta, fn ->
       result = run_batches(repo, t, now, opts, acc)
+      {dropped, kept} = detach_concurrently(repo, t, now, opts)
+      result = %{result | dropped: result.dropped ++ dropped, skipped: result.skipped ++ kept}
       {result, Map.merge(meta, Map.take(result, [:created, :dropped, :skipped]))}
     end)
   end
@@ -383,6 +396,10 @@ defmodule EctoPartition do
 
   defp expire(_repo, %{retention: nil}, _existing, _now, _budget, _skipped_before), do: {[], []}
 
+  # Done by detach_concurrently/4, outside these transactions.
+  defp expire(_repo, %{retention_action: :detach_concurrently}, _, _now, _budget, _skipped),
+    do: {[], []}
+
   defp expire(repo, t, existing, now, budget, skipped_before) do
     expired =
       t
@@ -415,6 +432,95 @@ defmodule EctoPartition do
       existing,
       &(match?(%DateTime{}, &1.to) and DateTime.compare(&1.to, cutoff) != :gt)
     )
+  end
+
+  # DETACH ... CONCURRENTLY can't run in a transaction block, so it runs after
+  # the batches, without a transaction, on one connection that holds the
+  # advisory lock at session level. Other nodes' maintenance transactions wait
+  # for it as usual: DETACH CONCURRENTLY only waits for transactions that hold
+  # a lock on the parent, and a transaction waiting for the advisory lock
+  # holds none.
+  defp detach_concurrently(_repo, %{retention_action: action, retention: retention}, _now, _opts)
+       when action != :detach_concurrently or retention == nil,
+       do: {[], []}
+
+  defp detach_concurrently(repo, t, now, opts) do
+    %{rows: [[version]]} = repo.query!("SELECT current_setting('server_version_num')::int")
+
+    check!(
+      version >= 140_000,
+      "retention_action: :detach_concurrently needs Postgres 14 or later"
+    )
+
+    existing = list(repo, t.table)
+
+    if default = Enum.find(existing, & &1.default) do
+      raise ArgumentError,
+            "ecto_partition: retention_action: :detach_concurrently does not work on " <>
+              "#{t.table}: it has a DEFAULT partition (#{default.name})"
+    end
+
+    if expired(t, existing, now) == [] do
+      {[], []}
+    else
+      check!(
+        not repo.in_transaction?(),
+        "retention_action: :detach_concurrently can't detach partitions inside a transaction"
+      )
+
+      repo.checkout(fn -> detach_locked(repo, t, now, opts) end)
+    end
+  end
+
+  defp detach_locked(repo, t, now, opts) do
+    %{rows: [[old_timeout]]} = repo.query!("SHOW lock_timeout")
+    lock!(repo, t, "pg_advisory_lock")
+
+    try do
+      repo.query!("SELECT set_config('lock_timeout', $1, false)", ["#{opts[:lock_timeout]}ms"])
+
+      # An interrupted DETACH CONCURRENTLY leaves the partition "detach
+      # pending", and no other partition can be detached concurrently until
+      # it is finished with FINALIZE, so pending ones go first.
+      %{rows: pending} =
+        repo.query!(
+          "SELECT inhrelid::regclass::text FROM pg_inherits WHERE inhparent = $1::text::regclass AND inhdetachpending",
+          [quote_name(t.table)]
+        )
+
+      pending = List.flatten(pending)
+
+      # Read again: another node may have detached some while we waited.
+      expired = t |> expired(list(repo, t.table), now) |> Enum.sort_by(&(&1.name not in pending))
+
+      # The hook already ran before a pending detach started. For the others it
+      # runs in a transaction of its own, so it can use Repo.stream.
+      {detach, kept} =
+        Enum.split_with(expired, fn p ->
+          p.name in pending or
+            repo.transaction(fn -> before_drop(t.before_drop, repo, p) end) == {:ok, true}
+        end)
+
+      # ponytail: FINALIZE waits for every transaction with an older snapshot,
+      # including another node's maintenance waiting for the advisory lock.
+      # Postgres reports that as a deadlock after deadlock_timeout and cancels
+      # one of the two; the next run tries again.
+      for %{name: name, to: to} <- detach do
+        how = if name in pending, do: "FINALIZE", else: "CONCURRENTLY"
+
+        # lock_timeout bounds the wait, not the repo's query timeout.
+        repo.query!("ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} #{how}", [],
+          timeout: :infinity
+        )
+
+        Logger.info("ecto_partition: detached #{name} (upper bound #{to})")
+      end
+
+      {Enum.map(detach, & &1.name), Enum.map(kept, & &1.name)}
+    after
+      repo.query!("SELECT set_config('lock_timeout', $1, false)", [old_timeout])
+      lock!(repo, t, "pg_advisory_unlock")
+    end
   end
 
   # Runs in the maintenance transaction, so the hook can read the partition
@@ -505,7 +611,11 @@ defmodule EctoPartition do
     )
 
     check!(is_integer(t.premake) and t.premake >= 0, ":premake must be a non-negative integer")
-    check!(t.retention_action in [:drop, :detach], ":retention_action must be :drop or :detach")
+
+    check!(
+      t.retention_action in [:drop, :detach, :detach_concurrently],
+      ":retention_action must be :drop, :detach or :detach_concurrently"
+    )
 
     check!(
       valid_retention?(t.retention),
