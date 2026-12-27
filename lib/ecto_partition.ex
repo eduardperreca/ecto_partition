@@ -119,6 +119,9 @@ defmodule EctoPartition do
     * `:lock_timeout` - milliseconds to wait for table locks while creating or
       dropping partitions. Default `5000`. `0` means no limit. This keeps a long-running query on
       the table from making maintenance queue up and block other queries.
+      The repo's `:timeout` does not apply: waiting for another node's
+      advisory lock, or for queries before a concurrent detach, can take
+      longer.
   """
   @spec maintain(Ecto.Repo.t(), [keyword()], keyword()) :: [result()]
   def maintain(repo, tables, opts \\ []) do
@@ -201,7 +204,9 @@ defmodule EctoPartition do
 
   ## Options
 
-    * `:lock_timeout` - as in `maintain/3`. Default `5000`.
+    * `:lock_timeout` - as in `maintain/3`. Default `5000`. The repo's
+      `:timeout` does not apply, so a large default partition does not make
+      it time out.
   """
   @spec split_default(Ecto.Repo.t(), keyword(), Date.t() | integer(), keyword()) ::
           non_neg_integer()
@@ -223,49 +228,56 @@ defmodule EctoPartition do
     parent = quote_name(t.table)
 
     {:ok, moved} =
-      repo.transaction(fn ->
-        lock!(repo, t, "pg_advisory_xact_lock")
-        key = partition_key!(repo, t)
-        existing = list(repo, t.table)
-        check!(Enum.any?(existing, & &1.default), "#{t.table} has no DEFAULT partition")
+      repo.transaction(
+        fn ->
+          lock!(repo, t, "pg_advisory_xact_lock")
+          key = partition_key!(repo, t)
+          existing = list(repo, t.table)
+          check!(Enum.any?(existing, & &1.default), "#{t.table} has no DEFAULT partition")
 
-        check!(
-          not Enum.any?(existing, &overlaps?(&1, bound(from), bound(to))),
-          "#{t.table} already has a partition overlapping [#{from}, #{to})"
-        )
-
-        # Generated columns can't be inserted into, Postgres computes them again.
-        %{rows: [[columns]]} =
-          repo.query!(
-            "SELECT string_agg(quote_ident(attname), ', ' ORDER BY attnum) FROM pg_attribute " <>
-              "WHERE attrelid = $1::text::regclass AND attnum > 0 AND NOT attisdropped AND attgenerated = ''",
-            [parent]
+          check!(
+            not Enum.any?(existing, &overlaps?(&1, bound(from), bound(to))),
+            "#{t.table} already has a partition overlapping [#{from}, #{to})"
           )
 
-        range = "#{key} >= #{literal(from)} AND #{key} < #{literal(to)}"
+          # Generated columns can't be inserted into, Postgres computes them again.
+          %{rows: [[columns]]} =
+            repo.query!(
+              "SELECT string_agg(quote_ident(attname), ', ' ORDER BY attnum) FROM pg_attribute " <>
+                "WHERE attrelid = $1::text::regclass AND attnum > 0 AND NOT attisdropped AND attgenerated = ''",
+              [parent]
+            )
 
-        with_lock_timeout(repo, opts[:lock_timeout], fn ->
-          %{num_rows: moved} =
+          range = "#{key} >= #{literal(from)} AND #{key} < #{literal(to)}"
+
+          with_lock_timeout(repo, opts[:lock_timeout], fn ->
+            %{num_rows: moved} =
+              repo.query!("""
+              CREATE TEMP TABLE ecto_partition_moving AS
+              WITH moved AS (DELETE FROM #{parent} WHERE #{range} RETURNING #{columns})
+              SELECT * FROM moved
+              """)
+
             repo.query!("""
-            CREATE TEMP TABLE ecto_partition_moving AS
-            WITH moved AS (DELETE FROM #{parent} WHERE #{range} RETURNING #{columns})
-            SELECT * FROM moved
+            CREATE TABLE #{quote_name(name)} PARTITION OF #{parent}
+            FOR VALUES FROM (#{literal(from)}) TO (#{literal(to)})
             """)
 
-          repo.query!("""
-          CREATE TABLE #{quote_name(name)} PARTITION OF #{parent}
-          FOR VALUES FROM (#{literal(from)}) TO (#{literal(to)})
-          """)
+            repo.query!(
+              "INSERT INTO #{parent} (#{columns}) OVERRIDING SYSTEM VALUE SELECT * FROM ecto_partition_moving"
+            )
 
-          repo.query!(
-            "INSERT INTO #{parent} (#{columns}) OVERRIDING SYSTEM VALUE SELECT * FROM ecto_partition_moving"
-          )
+            repo.query!("DROP TABLE ecto_partition_moving")
 
-          repo.query!("DROP TABLE ecto_partition_moving")
-          Logger.info("ecto_partition: moved #{moved} rows from the default partition to #{name}")
-          moved
-        end)
-      end)
+            Logger.info(
+              "ecto_partition: moved #{moved} rows from the default partition to #{name}"
+            )
+
+            moved
+          end)
+        end,
+        timeout: :infinity
+      )
 
     moved
   end
@@ -301,23 +313,30 @@ defmodule EctoPartition do
       else: run_batches(repo, t, now, opts, acc)
   end
 
+  # No repo :timeout: waiting for the advisory lock while another node
+  # works can take longer, and lock_timeout already bounds the table locks.
   defp run_transaction(repo, t, now, opts, skipped_before) do
     {:ok, result} =
-      repo.transaction(fn ->
-        lock!(repo, t, "pg_advisory_xact_lock")
-        key = partition_key!(repo, t)
-        existing = list(repo, t.table)
+      repo.transaction(
+        fn ->
+          lock!(repo, t, "pg_advisory_xact_lock")
+          key = partition_key!(repo, t)
+          existing = list(repo, t.table)
 
-        with_lock_timeout(repo, opts[:lock_timeout], fn ->
-          budget = opts[:batch_size]
-          {created, skipped} = create_missing(repo, t, key, existing, now, budget, skipped_before)
+          with_lock_timeout(repo, opts[:lock_timeout], fn ->
+            budget = opts[:batch_size]
 
-          {dropped, kept} =
-            expire(repo, t, existing, now, budget - length(created), skipped_before)
+            {created, skipped} =
+              create_missing(repo, t, key, existing, now, budget, skipped_before)
 
-          %{created: created, dropped: dropped, skipped: skipped ++ kept, kept: kept}
-        end)
-      end)
+            {dropped, kept} =
+              expire(repo, t, existing, now, budget - length(created), skipped_before)
+
+            %{created: created, dropped: dropped, skipped: skipped ++ kept, kept: kept}
+          end)
+        end,
+        timeout: :infinity
+      )
 
     result
   end
@@ -561,7 +580,9 @@ defmodule EctoPartition do
         "retention_action: :detach_concurrently can't detach partitions inside a transaction"
       )
 
-      repo.checkout(fn -> detach_locked(repo, t, now, opts) end)
+      # No repo :timeout: the detach waits for queries using the table, and
+      # lock_timeout bounds that wait.
+      repo.checkout(fn -> detach_locked(repo, t, now, opts) end, timeout: :infinity)
     end
   end
 
@@ -583,9 +604,7 @@ defmodule EctoPartition do
       pending = pending(repo, t)
 
       for name <- pending do
-        repo.query!("ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} FINALIZE", [],
-          timeout: :infinity
-        )
+        repo.query!("ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} FINALIZE")
 
         Logger.info("ecto_partition: finished detaching #{name}")
       end
@@ -600,12 +619,7 @@ defmodule EctoPartition do
         end)
 
       for %{name: name, to: to} <- detach do
-        # lock_timeout bounds the wait, not the repo's query timeout.
-        repo.query!(
-          "ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} CONCURRENTLY",
-          [],
-          timeout: :infinity
-        )
+        repo.query!("ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} CONCURRENTLY")
 
         Logger.info("ecto_partition: detached #{name} (upper bound #{to})")
       end

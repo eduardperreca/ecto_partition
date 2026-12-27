@@ -570,6 +570,67 @@ defmodule EctoPartitionTest do
     end
   end
 
+  # Makes this process use a repo whose queries time out after 500 ms.
+  defp short_timeout_repo do
+    start_supervised!({Repo, name: :short_timeout, timeout: 500, pool_size: 2})
+    Repo.put_dynamic_repo(:short_timeout)
+  end
+
+  # Holds a transaction open for a second after running sql.
+  defp hold(sql) do
+    parent = self()
+
+    Task.async(fn ->
+      Repo.transaction(fn ->
+        Repo.query!(sql)
+        send(parent, :holding)
+        Process.sleep(1000)
+      end)
+    end)
+
+    assert_receive :holding
+  end
+
+  test "waiting for another node is not cut off by the repo's timeout" do
+    create_events("timestamptz")
+    hold("SELECT pg_advisory_xact_lock(hashtext('ecto_partition'), 'events'::regclass::oid::int)")
+    short_timeout_repo()
+
+    assert [%{created: [_]}] =
+             EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 0]])
+  end
+
+  test "a concurrent detach waiting for queries is not cut off by the repo's timeout" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 2]],
+      now: ~U[2026-01-10 00:00:00Z]
+    )
+
+    hold("SELECT count(*) FROM events")
+    short_timeout_repo()
+
+    assert [%{dropped: ["events_p2026_01"]}] =
+             EctoPartition.maintain(Repo, [detach_concurrently()],
+               now: ~U[2026-03-01 00:00:00Z],
+               lock_timeout: 0
+             )
+  after
+    Repo.query!("DROP TABLE IF EXISTS events_p2026_01")
+  end
+
+  test "split_default waiting for queries is not cut off by the repo's timeout" do
+    create_events("timestamptz")
+    Repo.query!("CREATE TABLE events_default PARTITION OF events DEFAULT")
+    Repo.query!("INSERT INTO events VALUES (1, '2027-01-15 00:00:00+00')")
+    hold("SELECT count(*) FROM events")
+    short_timeout_repo()
+
+    assert EctoPartition.split_default(Repo, [table: "events", interval: :month], ~D[2027-01-01],
+             lock_timeout: 0
+           ) == 1
+  end
+
   test "telemetry events" do
     create_events("timestamptz")
 
