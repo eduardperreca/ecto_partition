@@ -89,6 +89,14 @@ schema "events" do
 end
 ```
 
+## Guides
+
+- [Getting started](guides/getting_started.md)
+- [Designing a partitioned table](guides/designing_a_table.md)
+- [Retention and archiving](guides/retention.md)
+- [Running in production](guides/production.md)
+- [Converting an existing table](guides/converting-a-table.md)
+
 ## Why partition
 
 Removing old rows with `DELETE` is slow, writes a lot of WAL and does not give the space back. Dropping a partition is a catalog change. Removing one month of 1,000,000 rows (about 190 MB) from a 2,000,000-row table, on Postgres 17 in Docker on an Apple M1 laptop, two runs ([script](https://github.com/eduardperreca/ecto_partition/blob/main/bench/delete_vs_drop.sql)):
