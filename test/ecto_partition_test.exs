@@ -165,6 +165,29 @@ defmodule EctoPartitionTest do
     Repo.query!("DROP TABLE IF EXISTS events_p2026_01")
   end
 
+  test ":detach_concurrently archives and detaches one partition at a time" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 3]],
+      now: ~U[2026-01-10 00:00:00Z]
+    )
+
+    hook = fn _repo, p ->
+      if p.name == "events_p2026_02", do: raise("upload failed"), else: :ok
+    end
+
+    assert_raise RuntimeError, "upload failed", fn ->
+      EctoPartition.maintain(Repo, [detach_concurrently(before_drop: hook)],
+        now: ~U[2026-04-01 00:00:00Z]
+      )
+    end
+
+    # The partition before the failing one is already detached.
+    assert names() == ["events_p2026_02", "events_p2026_03", "events_p2026_04"]
+  after
+    Repo.query!("DROP TABLE IF EXISTS events_p2026_01")
+  end
+
   test "an interrupted concurrent detach is finished by the next run" do
     create_events("timestamptz")
 

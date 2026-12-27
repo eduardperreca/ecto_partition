@@ -657,20 +657,23 @@ defmodule EctoPartition do
       Logger.info("ecto_partition: finished detaching #{name}")
     end
 
-    # The hook runs in a transaction of its own, so it can use Repo.stream.
-    # It is not called again for a pending detach: that one already started.
+    # One partition at a time, hook then detach, so a failed detach does not
+    # leave later partitions archived but attached, to be archived again. The
+    # hook runs in a transaction of its own, so it can use Repo.stream. It is
+    # not called again for a pending detach: that one already started.
     {detach, kept} =
       t
       |> expired(list(repo, t.table), now)
-      |> Enum.split_with(fn p ->
-        repo.transaction(fn -> before_drop(t.before_drop, repo, p) end) == {:ok, true}
+      |> Enum.split_with(fn %{name: name, to: to} = p ->
+        ok? = repo.transaction(fn -> before_drop(t.before_drop, repo, p) end) == {:ok, true}
+
+        if ok? do
+          repo.query!("ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} CONCURRENTLY")
+          Logger.info("ecto_partition: detached #{name} (upper bound #{to})")
+        end
+
+        ok?
       end)
-
-    for %{name: name, to: to} <- detach do
-      repo.query!("ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} CONCURRENTLY")
-
-      Logger.info("ecto_partition: detached #{name} (upper bound #{to})")
-    end
 
     {pending ++ Enum.map(detach, & &1.name), Enum.map(kept, & &1.name)}
   end
