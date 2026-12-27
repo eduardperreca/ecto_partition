@@ -184,8 +184,9 @@ Detached partitions stay in the database as plain tables; drop them when you no 
 - It can't run in a transaction, so `maintain/3` raises when called inside one, such as a migration, and there is something to detach.
 - It runs after the partitions are created, on one connection that holds the table's advisory lock at session level, so other nodes still wait for it.
 - Because of that session lock, it needs a direct connection to Postgres or a session-pooling proxy. Behind PgBouncer in transaction mode (`pool_mode = transaction`) the lock, the unlock and the `lock_timeout` setting can land on different server connections: the lock stays held and maintenance of the table stops on every node. Use `:detach` there.
-- It waits, up to `lock_timeout`, for every transaction that is using the table. If it runs out of time or is interrupted, Postgres leaves the partition "detach pending" (new queries no longer see it), and the next run finishes it with `DETACH PARTITION ... FINALIZE` without calling `before_drop` again, also if you have switched to `:detach` or `:drop` since.
-- `FINALIZE` also waits for older transactions, including another node's maintenance that is waiting for the advisory lock. Postgres reports that as a deadlock after `deadlock_timeout` (one second by default) and cancels one of the two; the next run tries again.
+- It waits, up to `lock_timeout`, for every transaction that is using the table. If it runs out of time or is interrupted, Postgres leaves the partition "detach pending" (new queries no longer see it). A later run finishes it with `DETACH PARTITION ... FINALIZE`, after creating partitions and without calling `before_drop` again, also if you have switched to `:detach` or `:drop` since. Until then no other partition of the table is detached.
+- `FINALIZE` waits, up to `lock_timeout`, for every older transaction in the database, such as a long report or `pg_dump`. If it runs out it logs a warning and the next run tries again. It can also deadlock with another node's maintenance waiting for the advisory lock; Postgres cancels one of the two after `deadlock_timeout`, and that one tries again on its next run.
+- A pending partition that is not past the retention cutoff was detached by someone else: it is left alone with a warning, and you finish it yourself.
 
 ## Telemetry
 
