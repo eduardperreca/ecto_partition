@@ -117,7 +117,7 @@ Per table:
 | `before_drop` | `nil` | `fn repo, partition -> ... end` or `{mod, fun, args}`, called before a partition is dropped or detached. Return `:ok` to go ahead; anything else keeps it. See [Archiving](#archiving-before-dropping). |
 | `backfill` | `false` | Also create missing partitions for past periods inside the retention window, for late rows or after an outage. Needs `retention`. |
 
-For the process: `repo`, `tables`, `every` (ms, default one hour), `lock_timeout` (ms, default 5000, 0 for none), `timeout` (ms one transaction may take, default the repo's `:timeout` or five minutes, whichever is longer), `name`. To run two of them, give each an `id` with `Supervisor.child_spec/2`.
+For the process: `repo`, `tables`, `every` (ms, default one hour), `lock_timeout` (ms, default 5000, 0 for none), `timeout` (ms one transaction may take, default the repo's `:timeout`), `name`. To run two of them, give each an `id` with `Supervisor.child_spec/2`.
 
 Partitions are named `events_p2026_12`, `events_p2026w52` and `events_p2026_12_26`. Names that would go over Postgres's 63-byte limit get a shortened table part and a hash. Bounds are UTC midnights, so a `:day` partition holds one UTC day. They work for `timestamptz`, `timestamp` (stored as UTC, as Ecto does) and `date` columns, and for a key that is an expression on one of them.
 
@@ -214,7 +214,7 @@ EctoPartition.split_default(MyApp.Repo, [table: "events", interval: :month], ~D[
 #=> 1520
 ```
 
-It takes the same table options as `maintain/3`, names the partition the way maintenance would and returns how many rows moved. It runs in one transaction: it deletes the rows from the default partition into a temporary table, creates the partition and inserts them back. Creating the partition scans the whole default partition and holds an `ACCESS EXCLUSIVE` lock on the table until the transaction commits, so with a large default partition run it when the table is quiet. Its `:timeout` option (default the repo's `:timeout` or five minutes, whichever is longer) bounds the whole transaction; waiting for maintenance on another node gives up after 15 seconds.
+It takes the same table options as `maintain/3`, names the partition the way maintenance would and returns how many rows moved. It runs in one transaction: it deletes the rows from the default partition into a temporary table, creates the partition and inserts them back. Creating the partition scans the whole default partition and holds an `ACCESS EXCLUSIVE` lock on the table until the transaction commits, so with a large default partition run it when the table is quiet. The whole transaction is bounded by the repo's `:timeout`; pass `timeout:` to raise it for a large default partition.
 
 Moving rows is a `DELETE` and an `INSERT`, so it would fire foreign key actions and triggers: an `ON DELETE CASCADE` from another table would delete the rows that reference the moved ones. Postgres has no way around that without superuser, so `split_default` raises if another table has a foreign key to the table or the table has triggers. Move those rows by hand, or don't keep a `DEFAULT` partition.
 
@@ -226,7 +226,7 @@ Creating any partition while a `DEFAULT` partition exists makes Postgres scan th
 - Each table is maintained in transactions holding `pg_advisory_xact_lock` on the table's oid, so every node of your app can run it at the same time. `:detach_concurrently` and `split_default/4` take the same lock.
 - A transaction creates or drops at most 10 partitions, then commits and goes on in a new one. A first run that has to create hundreds of partitions (`interval: :day` with `backfill`) therefore does not hit `max_locks_per_transaction`. When `maintain/3` runs inside a migration, everything shares the migration's transaction, so keep the first partitions there few.
 - `lock_timeout` is set inside that transaction, so maintenance gives up instead of queueing behind a long query and blocking everything else on the table. A failed run is logged, emits a telemetry exception event and is tried again on the next tick. One failing table does not stop the others.
-- Waiting for another node that is maintaining the same table gives up after 15 seconds, and the next run tries again. Each transaction, `before_drop` included, may hold its connection for `timeout` (default the repo's `:timeout` or five minutes, whichever is longer, so a large archive fits). When that runs out the connection is closed, which frees the lock, and the run fails. A hook stuck in Elixir code rather than in a query stays stuck, so give it its own timeout.
+- Each transaction, waiting for another node and `before_drop` included, may hold its connection for the repo's `:timeout`, or for `timeout` if you pass it; raise it when `before_drop` archives large partitions. When it runs out the connection is closed, which frees the lock, and the run fails. A hook stuck in Elixir code rather than in a query stays stuck, so give it its own timeout.
 
 ## Converting an existing table
 
