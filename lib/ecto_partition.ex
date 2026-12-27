@@ -60,7 +60,7 @@ defmodule EctoPartition do
 
     * `:repo`, `:tables` - required.
     * `:every` - milliseconds between runs. Default one hour.
-    * `:lock_timeout` - see `maintain/3`.
+    * `:lock_timeout`, `:timeout` - see `maintain/3`.
     * `:name` - optional process name.
 
   All bounds are UTC midnights. Existing partitions are read from the catalog,
@@ -76,6 +76,9 @@ defmodule EctoPartition do
   # How long to wait for another node maintaining the same table, like
   # Ecto's default query timeout.
   @lock_wait 15_000
+
+  # How long one maintenance transaction may hold its connection.
+  @timeout :timer.minutes(5)
 
   @type partition :: %{
           name: String.t(),
@@ -127,11 +130,16 @@ defmodule EctoPartition do
     * `:lock_timeout` - milliseconds to wait for table locks while creating or
       dropping partitions. Default `5000`. `0` means no limit. This keeps a long-running query on
       the table from making maintenance queue up and block other queries.
+    * `:timeout` - milliseconds one maintenance transaction may hold its
+      connection, including `:before_drop`, or the whole
+      `:detach_concurrently` step. Default five minutes, instead of the
+      repo's 15 seconds, so archiving a large partition fits. When it runs
+      out, the connection is closed, which ends the transaction and frees
+      the advisory lock, and the run raises. A hook stuck in Elixir code
+      (not in a query) keeps its process stuck: give it its own timeout.
 
   Waiting for another node that is maintaining the same table gives up after
-  15 seconds; the next run tries again. The repo's `:timeout` does not apply
-  to the rest, so a long `:before_drop` archive is not cut off: give the hook
-  its own timeout if it can hang.
+  15 seconds; the next run tries again.
   """
   @spec maintain(Ecto.Repo.t(), [keyword()], keyword()) :: [result()]
   def maintain(repo, tables, opts \\ []) do
@@ -140,6 +148,7 @@ defmodule EctoPartition do
       Keyword.validate!(opts,
         now: nil,
         lock_timeout: 5_000,
+        timeout: @timeout,
         batch_size: 10,
         lock_wait: @lock_wait
       )
@@ -224,14 +233,15 @@ defmodule EctoPartition do
   ## Options
 
     * `:lock_timeout` - as in `maintain/3`. Default `5000`. Waiting for
-      maintenance on another node gives up after 15 seconds. The repo's
-      `:timeout` does not apply, so a large default partition does not make
-      it time out.
+      maintenance on another node gives up after 15 seconds.
+    * `:timeout` - milliseconds the whole transaction may take. Default five
+      minutes, instead of the repo's 15 seconds, for large default
+      partitions.
   """
   @spec split_default(Ecto.Repo.t(), keyword(), Date.t() | integer(), keyword()) ::
           non_neg_integer()
   def split_default(repo, table, period, opts \\ []) do
-    opts = Keyword.validate!(opts, lock_timeout: 5_000)
+    opts = Keyword.validate!(opts, lock_timeout: 5_000, timeout: @timeout)
     t = normalize!(table)
 
     check!(
@@ -316,7 +326,7 @@ defmodule EctoPartition do
             moved
           end)
         end,
-        timeout: :infinity
+        timeout: opts[:timeout]
       )
 
     moved
@@ -353,8 +363,8 @@ defmodule EctoPartition do
       else: run_batches(repo, t, now, opts, acc)
   end
 
-  # No repo :timeout, so a long before_drop archive is not cut off. Waiting
-  # for another node is bounded by :lock_wait, table locks by :lock_timeout.
+  # :timeout bounds the whole transaction, including before_drop. Waiting for
+  # another node is bounded by :lock_wait, table locks by :lock_timeout.
   defp run_transaction(repo, t, now, opts, skipped_before) do
     {:ok, result} =
       repo.transaction(
@@ -378,7 +388,7 @@ defmodule EctoPartition do
             %{created: created, dropped: dropped, skipped: skipped ++ kept, kept: kept}
           end)
         end,
-        timeout: :infinity
+        timeout: opts[:timeout]
       )
 
     result
@@ -625,9 +635,9 @@ defmodule EctoPartition do
         "retention_action: :detach_concurrently can't detach partitions inside a transaction"
       )
 
-      # No repo :timeout: the detach waits for queries using the table, and
-      # lock_timeout bounds that wait.
-      repo.checkout(fn -> detach_locked(repo, t, now, opts) end, timeout: :infinity)
+      # :timeout bounds the whole step; each detach's wait for queries using
+      # the table is bounded by lock_timeout.
+      repo.checkout(fn -> detach_locked(repo, t, now, opts) end, timeout: opts[:timeout])
     end
   end
 
@@ -826,7 +836,15 @@ defmodule EctoPartition do
 
   @impl true
   def init(opts) do
-    opts = Keyword.validate!(opts, [:repo, :tables, every: :timer.hours(1), lock_timeout: 5_000])
+    opts =
+      Keyword.validate!(opts, [
+        :repo,
+        :tables,
+        every: :timer.hours(1),
+        lock_timeout: 5_000,
+        timeout: @timeout
+      ])
+
     check!(is_atom(opts[:repo]) and opts[:repo] != nil, "missing :repo")
     check!(is_list(opts[:tables]), "missing :tables")
     check!(is_integer(opts[:every]) and opts[:every] > 0, ":every must be a positive integer")
@@ -846,7 +864,7 @@ defmodule EctoPartition do
     # One table at a time, so a broken table does not stop the others.
     for table <- state.tables do
       try do
-        maintain(state.repo, [table], lock_timeout: state.lock_timeout)
+        maintain(state.repo, [table], lock_timeout: state.lock_timeout, timeout: state.timeout)
       rescue
         e ->
           Logger.error(
