@@ -8,7 +8,7 @@ defmodule EctoPartitionTest do
   alias Mix.Tasks.EctoPartition.Status
 
   @long "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-  @cleanup ~s(DROP TABLE IF EXISTS events, events_p2026_01, events_old, plain, #{@long}, "my ""events""" CASCADE)
+  @cleanup ~s(DROP TABLE IF EXISTS events, events_default, events_p2026_01, events_old, plain, #{@long}, "my ""events""" CASCADE)
 
   setup do
     Repo.query!(@cleanup)
@@ -456,6 +456,76 @@ defmodule EctoPartitionTest do
 
     assert log =~ "events_default has rows in [2027-01-01, 2027-02-01)"
     assert length(String.split(log, "skipped events_p2027_01")) == 2
+  end
+
+  test "split_default moves a period out of the DEFAULT partition" do
+    # Partitioned tables can have identity columns from Postgres 17.
+    %{rows: [[version]]} = Repo.query!("SELECT current_setting('server_version_num')::int")
+    id = if version >= 170_000, do: "bigint GENERATED ALWAYS AS IDENTITY", else: "bigserial"
+    day = "date GENERATED ALWAYS AS ((at AT TIME ZONE 'UTC')::date) STORED"
+
+    Repo.query!(
+      "CREATE TABLE events (id #{id}, at timestamptz NOT NULL, day #{day}) PARTITION BY RANGE (at)"
+    )
+
+    # Columns in another order than the parent's.
+    Repo.query!(
+      "CREATE TABLE events_default (at timestamptz NOT NULL, day #{day}, id bigint NOT NULL)"
+    )
+
+    Repo.query!("ALTER TABLE events ATTACH PARTITION events_default DEFAULT")
+
+    Repo.query!(
+      "INSERT INTO events (at) VALUES ('2027-01-15 00:00:00+00'), ('2027-01-31 23:59:59+00'), ('2027-02-01 00:00:00+00')"
+    )
+
+    table = [table: "events", interval: :month, premake: 2]
+
+    capture_log(fn ->
+      assert [%{skipped: ["events_p2027_01", "events_p2027_02"]}] =
+               EctoPartition.maintain(Repo, [table], now: ~U[2026-12-26 10:00:00Z])
+    end)
+
+    before = Repo.query!("SELECT id, at, day FROM events ORDER BY id").rows
+    assert EctoPartition.split_default(Repo, table, ~D[2027-01-20]) == 2
+
+    assert Repo.query!("SELECT id, at, day FROM events ORDER BY id").rows == before
+    assert %{rows: [[2]]} = Repo.query!("SELECT count(*) FROM events_p2027_01")
+    assert %{rows: [[1]]} = Repo.query!("SELECT count(*) FROM events_default")
+    assert %{rows: [[4]]} = Repo.query!("INSERT INTO events (at) VALUES (now()) RETURNING id")
+
+    assert_raise ArgumentError, ~r/already has a partition overlapping \[2027-01-01/, fn ->
+      EctoPartition.split_default(Repo, table, ~D[2027-01-01])
+    end
+
+    assert EctoPartition.split_default(Repo, table, ~D[2027-02-01]) == 1
+
+    assert [%{created: [], skipped: []}] =
+             EctoPartition.maintain(Repo, [table], now: ~U[2026-12-26 10:00:00Z])
+  end
+
+  test "split_default with integer ranges" do
+    Repo.query!("CREATE TABLE events (id bigint NOT NULL) PARTITION BY RANGE (id)")
+    Repo.query!("CREATE TABLE events_default PARTITION OF events DEFAULT")
+    Repo.query!("INSERT INTO events SELECT generate_series(1, 2500)")
+    table = [table: "events", interval: {:integer, 1000}]
+
+    assert EctoPartition.split_default(Repo, table, 1500) == 1000
+
+    assert %{from: 1000, to: 2000} =
+             Enum.find(EctoPartition.list(Repo, "events"), &(&1.name == "events_p1000"))
+
+    assert_raise ArgumentError, ~r/period must be a Date/, fn ->
+      EctoPartition.split_default(Repo, table, ~D[2027-01-01])
+    end
+  end
+
+  test "split_default needs a DEFAULT partition" do
+    create_events("timestamptz")
+
+    assert_raise ArgumentError, ~r/events has no DEFAULT partition/, fn ->
+      EctoPartition.split_default(Repo, [table: "events", interval: :month], ~D[2027-01-01])
+    end
   end
 
   test "telemetry events" do
