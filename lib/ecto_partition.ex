@@ -69,6 +69,10 @@ defmodule EctoPartition do
 
   @intervals [:day, :week, :month]
 
+  # How long to wait for another node maintaining the same table, like
+  # Ecto's default query timeout.
+  @lock_wait 15_000
+
   @type partition :: %{
           name: String.t(),
           from: DateTime.t() | integer() | nil,
@@ -119,14 +123,23 @@ defmodule EctoPartition do
     * `:lock_timeout` - milliseconds to wait for table locks while creating or
       dropping partitions. Default `5000`. `0` means no limit. This keeps a long-running query on
       the table from making maintenance queue up and block other queries.
-      The repo's `:timeout` does not apply: waiting for another node's
-      advisory lock, or for queries before a concurrent detach, can take
-      longer.
+
+  Waiting for another node that is maintaining the same table gives up after
+  15 seconds; the next run tries again. The repo's `:timeout` does not apply
+  to the rest, so a long `:before_drop` archive is not cut off: give the hook
+  its own timeout if it can hang.
   """
   @spec maintain(Ecto.Repo.t(), [keyword()], keyword()) :: [result()]
   def maintain(repo, tables, opts \\ []) do
-    # :batch_size is internal, for tests.
-    opts = Keyword.validate!(opts, now: nil, lock_timeout: 5_000, batch_size: 10)
+    # :batch_size and :lock_wait are internal, for tests.
+    opts =
+      Keyword.validate!(opts,
+        now: nil,
+        lock_timeout: 5_000,
+        batch_size: 10,
+        lock_wait: @lock_wait
+      )
+
     now = DateTime.shift_zone!(opts[:now] || DateTime.utc_now(), "Etc/UTC")
 
     check!(
@@ -206,7 +219,8 @@ defmodule EctoPartition do
 
   ## Options
 
-    * `:lock_timeout` - as in `maintain/3`. Default `5000`. The repo's
+    * `:lock_timeout` - as in `maintain/3`. Default `5000`. Waiting for
+      maintenance on another node gives up after 15 seconds. The repo's
       `:timeout` does not apply, so a large default partition does not make
       it time out.
   """
@@ -232,7 +246,7 @@ defmodule EctoPartition do
     {:ok, moved} =
       repo.transaction(
         fn ->
-          lock!(repo, t, "pg_advisory_xact_lock")
+          with_lock_timeout(repo, @lock_wait, fn -> lock!(repo, t, "pg_advisory_xact_lock") end)
           key = partition_key!(repo, t)
           existing = list(repo, t.table)
           default = Enum.find(existing, & &1.default)
@@ -335,13 +349,16 @@ defmodule EctoPartition do
       else: run_batches(repo, t, now, opts, acc)
   end
 
-  # No repo :timeout: waiting for the advisory lock while another node
-  # works can take longer, and lock_timeout already bounds the table locks.
+  # No repo :timeout, so a long before_drop archive is not cut off. Waiting
+  # for another node is bounded by :lock_wait, table locks by :lock_timeout.
   defp run_transaction(repo, t, now, opts, skipped_before) do
     {:ok, result} =
       repo.transaction(
         fn ->
-          lock!(repo, t, "pg_advisory_xact_lock")
+          with_lock_timeout(repo, opts[:lock_wait], fn ->
+            lock!(repo, t, "pg_advisory_xact_lock")
+          end)
+
           key = partition_key!(repo, t)
           existing = list(repo, t.table)
 
@@ -373,9 +390,9 @@ defmodule EctoPartition do
     )
   end
 
-  # Set inside the transaction after the advisory lock, so waiting for another
-  # node is not limited, and restored after so a surrounding transaction (such
-  # as a migration) keeps its own setting.
+  # Set inside the transaction, and restored after so a surrounding
+  # transaction (such as a migration) keeps its own setting. lock_timeout also
+  # bounds waiting for an advisory lock.
   defp with_lock_timeout(repo, ms, fun) do
     %{rows: [[old]]} = repo.query!("SHOW lock_timeout")
     repo.query!("SELECT set_config('lock_timeout', $1, true)", ["#{ms}ms"])
@@ -610,47 +627,52 @@ defmodule EctoPartition do
 
   defp detach_locked(repo, t, now, opts) do
     %{rows: [[old_timeout]]} = repo.query!("SHOW lock_timeout")
-    lock!(repo, t, "pg_advisory_lock")
+    set_timeout = &repo.query!("SELECT set_config('lock_timeout', $1, false)", [&1])
 
     try do
-      repo.query!("SELECT set_config('lock_timeout', $1, false)", ["#{opts[:lock_timeout]}ms"])
-
-      # An interrupted DETACH CONCURRENTLY leaves the partition "detach
-      # pending", and no other partition can be detached concurrently until
-      # it is finished with FINALIZE, so pending ones are finished first,
-      # expired or not. Read after the lock: another node may have done it.
-      # ponytail: FINALIZE waits for every transaction with an older snapshot,
-      # including another node's maintenance waiting for the advisory lock.
-      # Postgres reports that as a deadlock after deadlock_timeout and cancels
-      # one of the two; the next run tries again.
-      pending = pending(repo, t)
-
-      for name <- pending do
-        repo.query!("ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} FINALIZE")
-
-        Logger.info("ecto_partition: finished detaching #{name}")
-      end
-
-      # The hook runs in a transaction of its own, so it can use Repo.stream.
-      # It is not called again for a pending detach: that one already started.
-      {detach, kept} =
-        t
-        |> expired(list(repo, t.table), now)
-        |> Enum.split_with(fn p ->
-          repo.transaction(fn -> before_drop(t.before_drop, repo, p) end) == {:ok, true}
-        end)
-
-      for %{name: name, to: to} <- detach do
-        repo.query!("ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} CONCURRENTLY")
-
-        Logger.info("ecto_partition: detached #{name} (upper bound #{to})")
-      end
-
-      {pending ++ Enum.map(detach, & &1.name), Enum.map(kept, & &1.name)}
+      set_timeout.("#{opts[:lock_wait]}ms")
+      lock!(repo, t, "pg_advisory_lock")
+      set_timeout.("#{opts[:lock_timeout]}ms")
+      detach_all(repo, t, now)
     after
-      repo.query!("SELECT set_config('lock_timeout', $1, false)", [old_timeout])
       lock!(repo, t, "pg_advisory_unlock")
+      set_timeout.(old_timeout)
     end
+  end
+
+  defp detach_all(repo, t, now) do
+    # An interrupted DETACH CONCURRENTLY leaves the partition "detach
+    # pending", and no other partition can be detached concurrently until
+    # it is finished with FINALIZE, so pending ones are finished first,
+    # expired or not. Read after the lock: another node may have done it.
+    # ponytail: FINALIZE waits for every transaction with an older snapshot,
+    # including another node's maintenance waiting for the advisory lock.
+    # Postgres reports that as a deadlock after deadlock_timeout and cancels
+    # one of the two; the next run tries again.
+    pending = pending(repo, t)
+
+    for name <- pending do
+      repo.query!("ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} FINALIZE")
+
+      Logger.info("ecto_partition: finished detaching #{name}")
+    end
+
+    # The hook runs in a transaction of its own, so it can use Repo.stream.
+    # It is not called again for a pending detach: that one already started.
+    {detach, kept} =
+      t
+      |> expired(list(repo, t.table), now)
+      |> Enum.split_with(fn p ->
+        repo.transaction(fn -> before_drop(t.before_drop, repo, p) end) == {:ok, true}
+      end)
+
+    for %{name: name, to: to} <- detach do
+      repo.query!("ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} CONCURRENTLY")
+
+      Logger.info("ecto_partition: detached #{name} (upper bound #{to})")
+    end
+
+    {pending ++ Enum.map(detach, & &1.name), Enum.map(kept, & &1.name)}
   end
 
   defp pending(repo, t) do
