@@ -316,6 +316,26 @@ defmodule EctoPartitionTest do
     assert {:error, _} = Repo.query("SELECT 1 FROM events_p2026_01")
   end
 
+  test "a pending partition does not count as something to detach in a transaction" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 2]],
+      now: ~U[2026-01-10 00:00:00Z]
+    )
+
+    leave_pending("events_p2026_01")
+
+    assert {:ok, [%{dropped: []}]} =
+             Repo.transaction(fn ->
+               EctoPartition.maintain(Repo, [detach_concurrently()],
+                 now: ~U[2026-03-01 00:00:00Z]
+               )
+             end)
+  after
+    Repo.query("ALTER TABLE events DETACH PARTITION events_p2026_01 FINALIZE")
+    Repo.query!("DROP TABLE IF EXISTS events_p2026_01")
+  end
+
   test "a FINALIZE that has to wait does not stop new partitions" do
     create_events("timestamptz")
 
