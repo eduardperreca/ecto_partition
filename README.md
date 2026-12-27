@@ -230,6 +230,14 @@ pg_partman is the standard tool and does much more. But it is an extension: on m
 
 See [CONTRIBUTING.md](https://github.com/eduardperreca/ecto_partition/blob/main/CONTRIBUTING.md). Issues labelled [good first issue](https://github.com/eduardperreca/ecto_partition/labels/good%20first%20issue) are small and described in detail.
 
+## See also
+
+Other Ecto libraries from the same author:
+
+- [ecto_automigrate](https://github.com/eduardperreca/ecto_automigrate): generate Ecto migrations from changes to your schemas
+- [ecto_api_keys](https://github.com/eduardperreca/ecto_api_keys): prefixed, hashed API keys with scopes, rotation and a Plug
+- [nplusone](https://github.com/eduardperreca/nplusone): find N+1 queries per request, LiveView event, Oban job or test
+
 ## License
 
 MIT
