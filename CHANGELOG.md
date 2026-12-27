@@ -5,11 +5,15 @@
 Added
 
 - `retention_action: :detach_concurrently` detaches expired partitions with `DETACH PARTITION ... CONCURRENTLY` (Postgres 14 or later), so queries on the table are not blocked. A detach left pending by an interrupted run is finished with `FINALIZE` on the next run. It raises on older Postgres, on tables with a `DEFAULT` partition and inside a transaction.
-- `EctoPartition.split_default/4` moves the rows of one period out of the `DEFAULT` partition into a new partition, in one transaction, and returns how many rows moved. It replaces the SQL in the README.
+- `EctoPartition.split_default/4` moves the rows of one period out of the `DEFAULT` partition into a new partition, in one transaction, and returns how many rows moved. It replaces the SQL in the README. It refuses tables that another table has a foreign key to, or that have triggers, because moving the rows would fire them.
 
 Changed
 
 - The warning for a period skipped because of rows in the `DEFAULT` partition points to `split_default`.
+
+Fixed
+
+- Maintenance ran under the repo's query timeout (15 s by default), so a node waiting for another node's advisory lock could fail with a `DBConnection` timeout. `lock_timeout` now bounds the lock waits and the repo's timeout does not apply.
 
 ## 0.3.0 - 2026-12-26
 
