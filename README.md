@@ -168,7 +168,7 @@ end
  before_drop: {MyApp.PartitionArchive, :save, ["/var/archive"]}]
 ```
 
-To upload to S3 instead, stream the same rows into your S3 client's multipart upload. If the hook returns anything but `:ok`, the partition is kept, an error is logged and the partition is listed under `skipped`; the next run tries again. If it raises, the run for that table fails and nothing in that batch is dropped. With `retention_action: :detach_concurrently` the hook runs in a transaction of its own, just before the detach.
+To upload to S3 instead, stream the same rows into your S3 client's multipart upload. If the hook returns anything but `:ok`, the partition is kept, an error is logged and the partition is listed under `skipped`; the next run tries again. If it raises, the run for that table fails and nothing in that batch is dropped. With `retention_action: :detach_concurrently` the hook runs in a transaction of its own, just before the detach. Either way it can run again for the same partition when the drop or detach after it fails, so make it idempotent: write to the same file or object key each time, as above, or upsert.
 
 ## Detaching without blocking
 

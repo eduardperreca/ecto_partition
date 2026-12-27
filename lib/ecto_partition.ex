@@ -52,7 +52,10 @@ defmodule EctoPartition do
       detach, and not again for a pending detach). Return `:ok` to go ahead.
       Anything else keeps the partition, logs an error and lists it under
       `skipped`. Use it to archive the rows first. If the hook
-      raises, or a query in it fails, the run for that table fails.
+      raises, or a query in it fails, the run for that table fails. It can
+      run again for the same partition if the drop or detach after it fails
+      (with `:detach_concurrently` the hook's transaction commits first), so
+      make it idempotent: upsert, or overwrite the same file or object key.
     * `:backfill` - when `true`, also create missing partitions for past
       periods inside the retention window, for rows that arrive late or after
       an outage. Needs `:retention`. Default `false`.
