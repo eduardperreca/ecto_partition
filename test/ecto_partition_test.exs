@@ -207,6 +207,48 @@ defmodule EctoPartitionTest do
     Repo.query!("DROP TABLE IF EXISTS events_p2026_01")
   end
 
+  test "a pending detach is finished even when the partition has not expired" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 1]],
+      now: ~U[2026-03-10 00:00:00Z]
+    )
+
+    parent = self()
+
+    reader =
+      Task.async(fn ->
+        Repo.transaction(fn ->
+          Repo.query!("SELECT count(*) FROM events")
+          send(parent, :reading)
+          receive do: (:done -> :ok)
+        end)
+      end)
+
+    assert_receive :reading
+
+    # Someone started detaching next month's partition by hand and it was cut off.
+    Repo.checkout(fn ->
+      Repo.query!("SET lock_timeout = '100ms'")
+
+      assert {:error, _} =
+               Repo.query("ALTER TABLE events DETACH PARTITION events_p2026_04 CONCURRENTLY")
+
+      Repo.query!("RESET lock_timeout")
+    end)
+
+    send(reader.pid, :done)
+    Task.await(reader)
+    assert pending() == [["events_p2026_04"]]
+
+    assert [%{dropped: ["events_p2026_04"]}] =
+             EctoPartition.maintain(Repo, [detach_concurrently()], now: ~U[2026-03-10 00:00:00Z])
+
+    assert pending() == []
+  after
+    Repo.query!("DROP TABLE IF EXISTS events_p2026_04")
+  end
+
   test "concurrent runs detach each partition once" do
     create_events("timestamptz")
 
