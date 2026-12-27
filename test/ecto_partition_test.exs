@@ -683,22 +683,18 @@ defmodule EctoPartitionTest do
     assert_receive :holding
   end
 
-  test "waiting for another node is not cut off by the repo's timeout" do
+  test "without :timeout the repo's timeout applies, with it the given one" do
     create_events("timestamptz")
+    table = [table: "events", interval: :month, premake: 0]
     hold("SELECT pg_advisory_xact_lock(hashtext('ecto_partition'), 'events'::regclass::oid::int)")
     short_timeout_repo()
 
-    assert [%{created: [_]}] =
-             EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 0]])
-  end
+    capture_log(fn ->
+      assert_raise DBConnection.ConnectionError, fn -> EctoPartition.maintain(Repo, [table]) end
+    end)
 
-  test "waiting for another node gives up after a while" do
-    create_events("timestamptz")
-    hold("SELECT pg_advisory_xact_lock(hashtext('ecto_partition'), 'events'::regclass::oid::int)")
-
-    assert_raise Postgrex.Error, ~r/lock timeout/, fn ->
-      EctoPartition.maintain(Repo, [[table: "events", interval: :month]], lock_wait: 100)
-    end
+    # The other node still holds the lock for about half a second.
+    assert [%{created: [_]}] = EctoPartition.maintain(Repo, [table], timeout: 5_000)
   end
 
   test ":timeout ends a run stuck in before_drop and frees the lock" do
@@ -721,25 +717,10 @@ defmodule EctoPartitionTest do
     end)
 
     assert [%{dropped: ["events_p2026_01"]}] =
-             EctoPartition.maintain(Repo, [table], now: ~U[2026-03-01 00:00:00Z], lock_wait: 100)
+             EctoPartition.maintain(Repo, [table], now: ~U[2026-03-01 00:00:00Z], timeout: 1_000)
   end
 
-  test ":timeout defaults to five minutes or the repo's timeout if longer" do
-    config = Application.fetch_env!(:ecto_partition, Repo)
-    on_exit(fn -> Application.put_env(:ecto_partition, Repo, config) end)
-
-    for {repo_timeout, expected} <- [
-          {nil, :timer.minutes(5)},
-          {15_000, :timer.minutes(5)},
-          {:timer.hours(1), :timer.hours(1)},
-          {:infinity, :infinity}
-        ] do
-      Application.put_env(:ecto_partition, Repo, Keyword.put(config, :timeout, repo_timeout))
-      assert EctoPartition.default_timeout(Repo) == expected
-    end
-  end
-
-  test "a concurrent detach waiting for queries is not cut off by the repo's timeout" do
+  test ":timeout covers a concurrent detach waiting for queries" do
     create_events("timestamptz")
 
     EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 2]],
@@ -752,13 +733,14 @@ defmodule EctoPartitionTest do
     assert [%{dropped: ["events_p2026_01"]}] =
              EctoPartition.maintain(Repo, [detach_concurrently()],
                now: ~U[2026-03-01 00:00:00Z],
-               lock_timeout: 0
+               lock_timeout: 0,
+               timeout: 5_000
              )
   after
     Repo.query!("DROP TABLE IF EXISTS events_p2026_01")
   end
 
-  test "split_default waiting for queries is not cut off by the repo's timeout" do
+  test ":timeout covers split_default waiting for queries" do
     create_events("timestamptz")
     Repo.query!("CREATE TABLE events_default PARTITION OF events DEFAULT")
     Repo.query!("INSERT INTO events VALUES (1, '2027-01-15 00:00:00+00')")
@@ -766,7 +748,8 @@ defmodule EctoPartitionTest do
     short_timeout_repo()
 
     assert EctoPartition.split_default(Repo, [table: "events", interval: :month], ~D[2027-01-01],
-             lock_timeout: 0
+             lock_timeout: 0,
+             timeout: 5_000
            ) == 1
   end
 
