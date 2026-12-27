@@ -39,7 +39,8 @@ defmodule EctoPartition do
       changes, outside a transaction, holding the advisory lock at session
       level, and raises if called inside a transaction with partitions to
       detach. If it is interrupted, the partition is left "detach pending" and
-      the next run finishes it with `DETACH PARTITION ... FINALIZE`. It needs
+      a later run finishes it with `DETACH PARTITION ... FINALIZE`; until
+      then no other partition of the table is detached. It needs
       a direct connection or session pooling: behind a proxy in transaction
       pooling mode (PgBouncer's `pool_mode = transaction`) the session lock
       and setting can land on another server connection and stay there,
