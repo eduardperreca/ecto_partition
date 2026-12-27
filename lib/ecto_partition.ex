@@ -616,7 +616,10 @@ defmodule EctoPartition do
               "#{t.table}: it has a DEFAULT partition (#{default.name})"
     end
 
-    if expired(t, existing, now) == [] do
+    # Pending ones are finished by finish_pending/4, not here.
+    pending = pending(repo, t)
+
+    if Enum.reject(expired(t, existing, now), &(&1.name in pending)) == [] do
       {[], []}
     else
       check!(
