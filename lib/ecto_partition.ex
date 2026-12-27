@@ -77,7 +77,7 @@ defmodule EctoPartition do
   # Ecto's default query timeout.
   @lock_wait 15_000
 
-  # How long one maintenance transaction may hold its connection.
+  # The least time one maintenance transaction may hold its connection.
   @timeout :timer.minutes(5)
 
   @type partition :: %{
@@ -132,8 +132,9 @@ defmodule EctoPartition do
       the table from making maintenance queue up and block other queries.
     * `:timeout` - milliseconds one maintenance transaction may hold its
       connection, including `:before_drop`, or the whole
-      `:detach_concurrently` step. Default five minutes, instead of the
-      repo's 15 seconds, so archiving a large partition fits. When it runs
+      `:detach_concurrently` step. Default: the repo's `:timeout` if it is
+      longer than five minutes (`:infinity` included), else five minutes, so
+      archiving a large partition fits. When it runs
       out, the connection is closed, which ends the transaction and frees
       the advisory lock, and the run raises. A hook stuck in Elixir code
       (not in a query) keeps its process stuck: give it its own timeout.
@@ -148,11 +149,12 @@ defmodule EctoPartition do
       Keyword.validate!(opts,
         now: nil,
         lock_timeout: 5_000,
-        timeout: @timeout,
+        timeout: nil,
         batch_size: 10,
         lock_wait: @lock_wait
       )
 
+    opts = Keyword.put(opts, :timeout, opts[:timeout] || default_timeout(repo))
     now = DateTime.shift_zone!(opts[:now] || DateTime.utc_now(), "Etc/UTC")
 
     check!(
@@ -234,14 +236,13 @@ defmodule EctoPartition do
 
     * `:lock_timeout` - as in `maintain/3`. Default `5000`. Waiting for
       maintenance on another node gives up after 15 seconds.
-    * `:timeout` - milliseconds the whole transaction may take. Default five
-      minutes, instead of the repo's 15 seconds, for large default
-      partitions.
+    * `:timeout` - milliseconds the whole transaction may take. Default as in
+      `maintain/3`: at least five minutes, for large default partitions.
   """
   @spec split_default(Ecto.Repo.t(), keyword(), Date.t() | integer(), keyword()) ::
           non_neg_integer()
   def split_default(repo, table, period, opts \\ []) do
-    opts = Keyword.validate!(opts, lock_timeout: 5_000, timeout: @timeout)
+    opts = Keyword.validate!(opts, lock_timeout: 5_000, timeout: nil)
     t = normalize!(table)
 
     check!(
@@ -326,7 +327,7 @@ defmodule EctoPartition do
             moved
           end)
         end,
-        timeout: opts[:timeout]
+        timeout: opts[:timeout] || default_timeout(repo)
       )
 
     moved
@@ -834,6 +835,16 @@ defmodule EctoPartition do
   defp check!(true, _message), do: :ok
   defp check!(false, message), do: raise(ArgumentError, "ecto_partition: " <> message)
 
+  # A larger repo :timeout wins, so this never cuts off what worked before.
+  @doc false
+  def default_timeout(repo) do
+    case repo.config()[:timeout] do
+      :infinity -> :infinity
+      ms when is_integer(ms) and ms > @timeout -> ms
+      _ -> @timeout
+    end
+  end
+
   @doc false
   def start_link(opts) do
     {gen_opts, opts} = Keyword.split(opts, [:name])
@@ -848,7 +859,7 @@ defmodule EctoPartition do
         :tables,
         every: :timer.hours(1),
         lock_timeout: 5_000,
-        timeout: @timeout
+        timeout: nil
       ])
 
     check!(is_atom(opts[:repo]) and opts[:repo] != nil, "missing :repo")

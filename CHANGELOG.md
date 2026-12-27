@@ -4,7 +4,7 @@
 
 Added
 
-- `:timeout` option for `maintain/3` and the process: how long one maintenance transaction may hold its connection. Default five minutes.
+- `:timeout` option for `maintain/3` and the process: how long one maintenance transaction may hold its connection. Default: the repo's `:timeout` or five minutes, whichever is longer.
 - `retention_action: :detach_concurrently` detaches expired partitions with `DETACH PARTITION ... CONCURRENTLY` (Postgres 14 or later), so queries on the table are not blocked. A detach left pending by an interrupted run is finished with `FINALIZE` on the next run, whatever the `retention_action`. It raises on older Postgres, on tables with a `DEFAULT` partition and inside a transaction, and needs a direct or session-pooled connection.
 - `EctoPartition.split_default/4` moves the rows of one period out of the `DEFAULT` partition into a new partition, in one transaction, and returns how many rows moved. It replaces the SQL in the README. It refuses tables that another table has a foreign key to, or that have triggers, because moving the rows would fire them.
 
@@ -14,7 +14,7 @@ Changed
 
 Fixed
 
-- Each maintenance transaction ran under the repo's query timeout (15 s by default), so a `before_drop` archive of a large partition, or a batch of changes waiting for table locks, failed with a `DBConnection` timeout and disconnected. They now take a `:timeout` option (also on `split_default` and the process), default five minutes. Waiting for another node's advisory lock gives up after 15 s with a lock timeout error, and the next run tries again.
+- Each maintenance transaction ran under the repo's query timeout (15 s by default), so a `before_drop` archive of a large partition, or a batch of changes waiting for table locks, failed with a `DBConnection` timeout and disconnected. They now take a `:timeout` option (also on `split_default` and the process), by default the repo's `:timeout` or five minutes, whichever is longer. Waiting for another node's advisory lock gives up after 15 s with a lock timeout error, and the next run tries again.
 
 ## 0.3.0 - 2026-12-26
 
