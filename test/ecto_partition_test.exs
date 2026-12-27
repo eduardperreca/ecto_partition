@@ -230,46 +230,73 @@ defmodule EctoPartitionTest do
     Repo.query!("DROP TABLE IF EXISTS events_p2026_01")
   end
 
-  test "a pending detach is finished even when the partition has not expired" do
-    create_events("timestamptz")
+  # Starts a concurrent detach of name and cuts it off, as a crash would.
+  defp leave_pending(name) do
+    reader = hold("SELECT count(*) FROM events")
 
-    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 1]],
-      now: ~U[2026-03-10 00:00:00Z]
-    )
-
-    parent = self()
-
-    reader =
-      Task.async(fn ->
-        Repo.transaction(fn ->
-          Repo.query!("SELECT count(*) FROM events")
-          send(parent, :reading)
-          receive do: (:done -> :ok)
-        end)
-      end)
-
-    assert_receive :reading
-
-    # Someone started detaching next month's partition by hand and it was cut off.
     Repo.checkout(fn ->
       Repo.query!("SET lock_timeout = '100ms'")
-
-      assert {:error, _} =
-               Repo.query("ALTER TABLE events DETACH PARTITION events_p2026_04 CONCURRENTLY")
-
+      assert {:error, _} = Repo.query("ALTER TABLE events DETACH PARTITION #{name} CONCURRENTLY")
       Repo.query!("RESET lock_timeout")
     end)
 
-    send(reader.pid, :done)
     Task.await(reader)
+    assert pending() == [[name]]
+  end
+
+  test "a pending partition that has not expired is left alone" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 3]],
+      now: ~U[2026-01-10 00:00:00Z]
+    )
+
+    # Someone detached April by hand and was cut off.
+    leave_pending("events_p2026_04")
+
+    log =
+      capture_log(fn ->
+        assert [%{created: [], dropped: []}] =
+                 EctoPartition.maintain(Repo, [detach_concurrently(premake: 1)],
+                   now: ~U[2026-03-10 00:00:00Z]
+                 )
+      end)
+
+    assert log =~ "events_p2026_04 is detach pending but not expired"
+    # January has expired, but Postgres allows one pending detach per table.
+    assert log =~ "not detaching partitions of events while events_p2026_04 is detach pending"
     assert pending() == [["events_p2026_04"]]
-
-    assert [%{dropped: ["events_p2026_04"]}] =
-             EctoPartition.maintain(Repo, [detach_concurrently()], now: ~U[2026-03-10 00:00:00Z])
-
-    assert pending() == []
+    assert "events_p2026_01" in names()
   after
+    Repo.query("ALTER TABLE events DETACH PARTITION events_p2026_04 FINALIZE")
     Repo.query!("DROP TABLE IF EXISTS events_p2026_04")
+  end
+
+  test "a FINALIZE that has to wait does not stop new partitions" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 2]],
+      now: ~U[2026-01-10 00:00:00Z]
+    )
+
+    leave_pending("events_p2026_01")
+    # FINALIZE waits for every older snapshot, like this one.
+    hold(["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", "SELECT 1"])
+    table = [table: "events", interval: :month, premake: 2, retention: {1, :month}]
+
+    log =
+      capture_log(fn ->
+        assert [%{created: ["events_p2026_04", "events_p2026_05"], dropped: []}] =
+                 EctoPartition.maintain(Repo, [table],
+                   now: ~U[2026-03-01 00:00:00Z],
+                   lock_timeout: 200
+                 )
+      end)
+
+    assert log =~ "could not finish detaching events_p2026_01"
+    assert pending() == [["events_p2026_01"]]
+  after
+    Repo.query!("DROP TABLE IF EXISTS events_p2026_01")
   end
 
   test "a pending detach is finished with retention_action: :detach too" do
@@ -279,24 +306,18 @@ defmodule EctoPartitionTest do
       now: ~U[2026-01-10 00:00:00Z]
     )
 
-    hold("SELECT count(*) FROM events")
+    leave_pending("events_p2026_01")
 
-    Repo.checkout(fn ->
-      Repo.query!("SET lock_timeout = '100ms'")
-
-      assert {:error, _} =
-               Repo.query("ALTER TABLE events DETACH PARTITION events_p2026_01 CONCURRENTLY")
-
-      Repo.query!("RESET lock_timeout")
-    end)
-
-    assert pending() == [["events_p2026_01"]]
-    table = [table: "events", interval: :month, retention: {1, :month}, retention_action: :detach]
+    table = [
+      table: "events",
+      interval: :month,
+      premake: 2,
+      retention: {1, :month},
+      retention_action: :detach
+    ]
 
     assert [%{created: ["events_p2026_04", "events_p2026_05"], dropped: ["events_p2026_01"]}] =
-             EctoPartition.maintain(Repo, [Keyword.put(table, :premake, 2)],
-               now: ~U[2026-03-01 00:00:00Z]
-             )
+             EctoPartition.maintain(Repo, [table], now: ~U[2026-03-01 00:00:00Z])
 
     assert pending() == []
   after
@@ -672,15 +693,17 @@ defmodule EctoPartitionTest do
   defp hold(sql) do
     parent = self()
 
-    Task.async(fn ->
-      Repo.transaction(fn ->
-        Repo.query!(sql)
-        send(parent, :holding)
-        Process.sleep(1000)
+    task =
+      Task.async(fn ->
+        Repo.transaction(fn ->
+          Enum.each(List.wrap(sql), &Repo.query!/1)
+          send(parent, :holding)
+          Process.sleep(1000)
+        end)
       end)
-    end)
 
     assert_receive :holding
+    task
   end
 
   test "without :timeout the repo's timeout applies, with it the given one" do
@@ -689,8 +712,10 @@ defmodule EctoPartitionTest do
     hold("SELECT pg_advisory_xact_lock(hashtext('ecto_partition'), 'events'::regclass::oid::int)")
     short_timeout_repo()
 
+    # The pool cancels the waiting query, or drops the connection.
     capture_log(fn ->
-      assert_raise DBConnection.ConnectionError, fn -> EctoPartition.maintain(Repo, [table]) end
+      assert %error{} = catch_error(EctoPartition.maintain(Repo, [table]))
+      assert error in [Postgrex.Error, DBConnection.ConnectionError]
     end)
 
     # The other node still holds the lock for about half a second.
