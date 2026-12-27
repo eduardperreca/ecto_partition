@@ -39,7 +39,11 @@ defmodule EctoPartition do
       changes, outside a transaction, holding the advisory lock at session
       level, and raises if called inside a transaction with partitions to
       detach. If it is interrupted, the partition is left "detach pending" and
-      the next run finishes it with `DETACH PARTITION ... FINALIZE`.
+      the next run finishes it with `DETACH PARTITION ... FINALIZE`. It needs
+      a direct connection or session pooling: behind a proxy in transaction
+      pooling mode (PgBouncer's `pool_mode = transaction`) the session lock
+      and setting can land on another server connection and stay there,
+      blocking maintenance of the table.
     * `:before_drop` - called as `fun.(repo, partition)` or
       `apply(mod, fun, [repo, partition | args])` before a partition is
       dropped or detached, inside the maintenance transaction (with
@@ -585,6 +589,8 @@ defmodule EctoPartition do
     )
   end
 
+  # ponytail: session state (advisory lock, lock_timeout) across statements,
+  # so this breaks behind transaction pooling; documented, not detected.
   # DETACH ... CONCURRENTLY can't run in a transaction block, so it runs after
   # the batches, without a transaction, on one connection that holds the
   # advisory lock at session level. Other nodes' maintenance transactions wait
