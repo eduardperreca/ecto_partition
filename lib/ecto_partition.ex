@@ -177,6 +177,99 @@ defmodule EctoPartition do
     end
   end
 
+  @doc """
+  Moves the rows of one period out of the table's `DEFAULT` partition into a
+  new partition for that period, in one transaction, and returns how many
+  rows moved.
+
+      EctoPartition.split_default(MyApp.Repo, [table: "events", interval: :month], ~D[2027-01-01])
+      #=> 1520
+
+  `table` takes the same options as in `maintain/3`; the partition gets the
+  name and bounds maintenance would give it. `period` is any date in the
+  period, or any key in the range for `{:integer, size}`.
+
+  It deletes the period's rows from the default partition into a temporary
+  table, creates the partition and inserts them back. Creating the partition
+  scans the whole default partition and holds an `ACCESS EXCLUSIVE` lock on
+  the table and the default partition until commit, so other queries on the
+  table wait while the rows are inserted back. If rows for the period arrive
+  in the default partition while it runs, it fails and changes nothing.
+
+  Raises `ArgumentError` if the table has no `DEFAULT` partition or already
+  has a partition overlapping the period.
+
+  ## Options
+
+    * `:lock_timeout` - as in `maintain/3`. Default `5000`.
+  """
+  @spec split_default(Ecto.Repo.t(), keyword(), Date.t() | integer(), keyword()) ::
+          non_neg_integer()
+  def split_default(repo, table, period, opts \\ []) do
+    opts = Keyword.validate!(opts, lock_timeout: 5_000)
+    t = normalize!(table)
+
+    check!(
+      if(match?({:integer, _}, t.interval),
+        do: is_integer(period),
+        else: is_struct(period, Date)
+      ),
+      "period must be a Date, or an integer for {:integer, size}"
+    )
+
+    from = period_start(period, t.interval)
+    to = next(from, t.interval)
+    name = partition_name(t.table, suffix(from, t.interval))
+    parent = quote_name(t.table)
+
+    {:ok, moved} =
+      repo.transaction(fn ->
+        lock!(repo, t, "pg_advisory_xact_lock")
+        key = partition_key!(repo, t)
+        existing = list(repo, t.table)
+        check!(Enum.any?(existing, & &1.default), "#{t.table} has no DEFAULT partition")
+
+        check!(
+          not Enum.any?(existing, &overlaps?(&1, bound(from), bound(to))),
+          "#{t.table} already has a partition overlapping [#{from}, #{to})"
+        )
+
+        # Generated columns can't be inserted into, Postgres computes them again.
+        %{rows: [[columns]]} =
+          repo.query!(
+            "SELECT string_agg(quote_ident(attname), ', ' ORDER BY attnum) FROM pg_attribute " <>
+              "WHERE attrelid = $1::text::regclass AND attnum > 0 AND NOT attisdropped AND attgenerated = ''",
+            [parent]
+          )
+
+        range = "#{key} >= #{literal(from)} AND #{key} < #{literal(to)}"
+
+        with_lock_timeout(repo, opts[:lock_timeout], fn ->
+          %{num_rows: moved} =
+            repo.query!("""
+            CREATE TEMP TABLE ecto_partition_moving AS
+            WITH moved AS (DELETE FROM #{parent} WHERE #{range} RETURNING #{columns})
+            SELECT * FROM moved
+            """)
+
+          repo.query!("""
+          CREATE TABLE #{quote_name(name)} PARTITION OF #{parent}
+          FOR VALUES FROM (#{literal(from)}) TO (#{literal(to)})
+          """)
+
+          repo.query!(
+            "INSERT INTO #{parent} (#{columns}) OVERRIDING SYSTEM VALUE SELECT * FROM ecto_partition_moving"
+          )
+
+          repo.query!("DROP TABLE ecto_partition_moving")
+          Logger.info("ecto_partition: moved #{moved} rows from the default partition to #{name}")
+          moved
+        end)
+      end)
+
+    moved
+  end
+
   defp maintain_table(repo, t, now, opts) do
     meta = %{repo: repo, table: t.table}
     acc = %{table: t.table, created: [], dropped: [], skipped: []}
@@ -322,7 +415,7 @@ defmodule EctoPartition do
   # largest key. An index on the key (the primary key has one) keeps max fast.
   defp first_and_last(repo, %{interval: {:integer, size}} = t, key, _now) do
     %{rows: [[max]]} = repo.query!("SELECT max(#{key}) FROM #{quote_name(t.table)}")
-    current = Integer.floor_div(max || 0, size) * size
+    current = period_start(max || 0, t.interval)
     {current, current + t.premake * size}
   end
 
@@ -352,7 +445,7 @@ defmodule EctoPartition do
     if found do
       Logger.warning(
         "ecto_partition: skipped #{name}: default partition #{default.name} has rows in [#{from}, #{to}). " <>
-          "Move them out of the default partition and the next run will create it."
+          "Move them out with EctoPartition.split_default/3."
       )
     end
 
@@ -561,6 +654,7 @@ defmodule EctoPartition do
   defp bound(int) when is_integer(int), do: int
   defp bound(date), do: DateTime.new!(date, ~T[00:00:00])
 
+  defp period_start(int, {:integer, size}), do: Integer.floor_div(int, size) * size
   defp period_start(date, :day), do: date
   defp period_start(date, :week), do: Date.beginning_of_week(date, :monday)
   defp period_start(date, :month), do: Date.beginning_of_month(date)
