@@ -199,8 +199,10 @@ defmodule EctoPartition do
   table wait while the rows are inserted back. If rows for the period arrive
   in the default partition while it runs, it fails and changes nothing.
 
-  Raises `ArgumentError` if the table has no `DEFAULT` partition or already
-  has a partition overlapping the period.
+  Raises `ArgumentError` if the table has no `DEFAULT` partition, already
+  has a partition overlapping the period, or is referenced by a foreign key
+  or has triggers. Moving rows is a `DELETE` and an `INSERT`, which would
+  fire them: an `ON DELETE CASCADE` would delete the referencing rows.
 
   ## Options
 
@@ -233,11 +235,31 @@ defmodule EctoPartition do
           lock!(repo, t, "pg_advisory_xact_lock")
           key = partition_key!(repo, t)
           existing = list(repo, t.table)
-          check!(Enum.any?(existing, & &1.default), "#{t.table} has no DEFAULT partition")
+          default = Enum.find(existing, & &1.default)
+          check!(default != nil, "#{t.table} has no DEFAULT partition")
 
           check!(
             not Enum.any?(existing, &overlaps?(&1, bound(from), bound(to))),
             "#{t.table} already has a partition overlapping [#{from}, #{to})"
+          )
+
+          # Moving rows is a DELETE and an INSERT, so it fires foreign key
+          # actions and triggers, also on the default partition itself: an
+          # ON DELETE CASCADE would delete the referencing rows. Postgres has
+          # no way to move rows without that short of superuser, so refuse.
+          %{rows: [[fires]]} =
+            repo.query!(
+              """
+              SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE contype = 'f' AND confrelid IN ($1::text::regclass, $2::text::regclass))
+                  OR EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid IN ($1::text::regclass, $2::text::regclass) AND NOT tgisinternal)
+              """,
+              [parent, default.name]
+            )
+
+          check!(
+            not fires,
+            "split_default does not work on #{t.table}: it is referenced by a foreign key " <>
+              "or has triggers, which moving its rows would fire"
           )
 
           # Generated columns can't be inserted into, Postgres computes them again.
