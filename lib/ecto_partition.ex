@@ -374,9 +374,10 @@ defmodule EctoPartition do
           end)
 
           key = partition_key!(repo, t)
-          existing = list(repo, t.table)
 
           with_lock_timeout(repo, opts[:lock_timeout], fn ->
+            finished = finish_pending(repo, t)
+            existing = list(repo, t.table)
             budget = opts[:batch_size]
 
             {created, skipped} =
@@ -385,7 +386,12 @@ defmodule EctoPartition do
             {dropped, kept} =
               expire(repo, t, existing, now, budget - length(created), skipped_before)
 
-            %{created: created, dropped: dropped, skipped: skipped ++ kept, kept: kept}
+            %{
+              created: created,
+              dropped: finished ++ dropped,
+              skipped: skipped ++ kept,
+              kept: kept
+            }
           end)
         end,
         timeout: opts[:timeout]
@@ -627,7 +633,7 @@ defmodule EctoPartition do
               "#{t.table}: it has a DEFAULT partition (#{default.name})"
     end
 
-    if pending(repo, t) == [] and expired(t, existing, now) == [] do
+    if expired(t, existing, now) == [] do
       {[], []}
     else
       check!(
@@ -657,26 +663,9 @@ defmodule EctoPartition do
   end
 
   defp detach_all(repo, t, now) do
-    # An interrupted DETACH CONCURRENTLY leaves the partition "detach
-    # pending", and no other partition can be detached concurrently until
-    # it is finished with FINALIZE, so pending ones are finished first,
-    # expired or not. Read after the lock: another node may have done it.
-    # ponytail: FINALIZE waits for every transaction with an older snapshot,
-    # including another node's maintenance waiting for the advisory lock.
-    # Postgres reports that as a deadlock after deadlock_timeout and cancels
-    # one of the two; the next run tries again.
-    pending = pending(repo, t)
-
-    for name <- pending do
-      repo.query!("ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} FINALIZE")
-
-      Logger.info("ecto_partition: finished detaching #{name}")
-    end
-
     # One partition at a time, hook then detach, so a failed detach does not
     # leave later partitions archived but attached, to be archived again. The
-    # hook runs in a transaction of its own, so it can use Repo.stream. It is
-    # not called again for a pending detach: that one already started.
+    # hook runs in a transaction of its own, so it can use Repo.stream.
     {detach, kept} =
       t
       |> expired(list(repo, t.table), now)
@@ -691,15 +680,32 @@ defmodule EctoPartition do
         ok?
       end)
 
-    {pending ++ Enum.map(detach, & &1.name), Enum.map(kept, & &1.name)}
+    {Enum.map(detach, & &1.name), Enum.map(kept, & &1.name)}
   end
 
-  defp pending(repo, t) do
-    repo.query!(
-      "SELECT inhrelid::regclass::text FROM pg_inherits WHERE inhparent = $1::text::regclass AND inhdetachpending",
-      [quote_name(t.table)]
-    ).rows
-    |> List.flatten()
+  # An interrupted DETACH CONCURRENTLY leaves the partition "detach pending":
+  # a plain DETACH of it fails, and no other partition can be detached
+  # concurrently, so every run finishes them first, whatever the
+  # retention_action and the partition's bounds. FINALIZE can run in this
+  # transaction. inhdetachpending is read through jsonb because Postgres
+  # before 14 has no such column (and no pending partitions).
+  # ponytail: FINALIZE waits for every transaction with an older snapshot,
+  # including another node's maintenance waiting for the advisory lock.
+  # Postgres reports that as a deadlock after deadlock_timeout and cancels
+  # one of the two; the next run tries again.
+  defp finish_pending(repo, t) do
+    %{rows: rows} =
+      repo.query!(
+        "SELECT inhrelid::regclass::text FROM pg_inherits i " <>
+          "WHERE inhparent = $1::text::regclass AND (to_jsonb(i) ->> 'inhdetachpending')::boolean",
+        [quote_name(t.table)]
+      )
+
+    for [name] <- rows do
+      repo.query!("ALTER TABLE #{quote_name(t.table)} DETACH PARTITION #{name} FINALIZE")
+      Logger.info("ecto_partition: finished detaching #{name}")
+      name
+    end
   end
 
   # Runs in the maintenance transaction, so the hook can read the partition
