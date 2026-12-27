@@ -123,6 +123,143 @@ defmodule EctoPartitionTest do
     Repo.query!("SELECT 1 FROM events_p2026_01")
   end
 
+  defp pending do
+    Repo.query!(
+      "SELECT inhrelid::regclass::text FROM pg_inherits WHERE inhparent = 'events'::regclass AND inhdetachpending"
+    ).rows
+  end
+
+  defp detach_concurrently(opts \\ []) do
+    Keyword.merge(
+      [
+        table: "events",
+        interval: :month,
+        premake: 0,
+        retention: {1, :month},
+        retention_action: :detach_concurrently
+      ],
+      opts
+    )
+  end
+
+  test "retention_action: :detach_concurrently detaches outside a transaction" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 2]],
+      now: ~U[2026-01-10 00:00:00Z]
+    )
+
+    hook = fn repo, _p -> if repo.in_transaction?(), do: :ok, else: :not_in_transaction end
+
+    assert [%{created: [], dropped: ["events_p2026_01"], skipped: []}] =
+             EctoPartition.maintain(Repo, [detach_concurrently(before_drop: hook)],
+               now: ~U[2026-03-01 00:00:00Z]
+             )
+
+    assert names() == ["events_p2026_02", "events_p2026_03"]
+    Repo.query!("SELECT 1 FROM events_p2026_01")
+
+    # The pooled connection gets its lock_timeout back.
+    assert %{rows: [["0"]]} = Repo.query!("SHOW lock_timeout")
+  after
+    Repo.query!("DROP TABLE IF EXISTS events_p2026_01")
+  end
+
+  test "an interrupted concurrent detach is finished by the next run" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 2]],
+      now: ~U[2026-01-10 00:00:00Z]
+    )
+
+    # A transaction reading the table makes DETACH CONCURRENTLY wait for it,
+    # after the partition is already marked as pending.
+    parent = self()
+
+    reader =
+      Task.async(fn ->
+        Repo.transaction(fn ->
+          Repo.query!("SELECT count(*) FROM events")
+          send(parent, :reading)
+          receive do: (:done -> :ok)
+        end)
+      end)
+
+    assert_receive :reading
+
+    assert_raise Postgrex.Error, ~r/lock timeout/, fn ->
+      EctoPartition.maintain(Repo, [detach_concurrently()],
+        now: ~U[2026-03-01 00:00:00Z],
+        lock_timeout: 100
+      )
+    end
+
+    assert pending() == [["events_p2026_01"]]
+    send(reader.pid, :done)
+    Task.await(reader)
+
+    assert [%{dropped: ["events_p2026_01"]}] =
+             EctoPartition.maintain(Repo, [detach_concurrently()], now: ~U[2026-03-01 00:00:00Z])
+
+    assert pending() == []
+    assert names() == ["events_p2026_02", "events_p2026_03"]
+  after
+    Repo.query!("DROP TABLE IF EXISTS events_p2026_01")
+  end
+
+  test "concurrent runs detach each partition once" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :day, premake: 9]],
+      now: ~U[2026-12-01 00:00:00Z]
+    )
+
+    table = detach_concurrently(interval: :day, retention: {1, :day})
+
+    dropped =
+      1..4
+      |> Enum.map(fn _ ->
+        Task.async(fn -> EctoPartition.maintain(Repo, [table], now: ~U[2026-12-08 00:00:00Z]) end)
+      end)
+      |> Enum.flat_map(&Task.await/1)
+      |> Enum.flat_map(& &1.dropped)
+
+    assert Enum.sort(dropped) == Enum.map(1..6, &"events_p2026_12_0#{&1}")
+  after
+    Repo.query!("DROP TABLE IF EXISTS #{Enum.map_join(1..6, ", ", &"events_p2026_12_0#{&1}")}")
+  end
+
+  test ":detach_concurrently refuses a table with a DEFAULT partition" do
+    create_events("timestamptz")
+    Repo.query!("CREATE TABLE events_default PARTITION OF events DEFAULT")
+
+    assert_raise ArgumentError, ~r/it has a DEFAULT partition \(events_default\)/, fn ->
+      EctoPartition.maintain(Repo, [detach_concurrently()])
+    end
+  end
+
+  test ":detach_concurrently refuses to detach inside a transaction" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 0]],
+      now: ~U[2026-01-10 00:00:00Z]
+    )
+
+    assert_raise ArgumentError, ~r/inside a transaction/, fn ->
+      Repo.transaction(fn ->
+        EctoPartition.maintain(Repo, [detach_concurrently()], now: ~U[2026-03-01 00:00:00Z])
+      end)
+    end
+
+    # With nothing to detach it works in a migration too.
+    assert {:ok, [%{created: ["events_p2026_02"]}]} =
+             Repo.transaction(fn ->
+               EctoPartition.maintain(Repo, [detach_concurrently(retention: {3, :month})],
+                 now: ~U[2026-02-10 00:00:00Z]
+               )
+             end)
+  end
+
   test "running twice changes nothing" do
     create_events("timestamptz")
     table = [table: "events", interval: :week, premake: 4, retention: {8, :week}]
