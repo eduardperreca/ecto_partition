@@ -57,7 +57,8 @@ defmodule Mix.Tasks.EctoPartition.Gen.Migration do
         Mix.raise("there is already a migration named #{name} in #{path}")
       end
 
-      file = Path.join(path, "#{timestamp()}_#{name}.exs")
+      stamp = Calendar.strftime(DateTime.utc_now(), "%Y%m%d%H%M%S")
+      file = Path.join(path, "#{stamp}_#{name}.exs")
       mod = Module.concat([repo, Migrations, Macro.camelize(name)])
 
       create_file(
@@ -82,11 +83,6 @@ defmodule Mix.Tasks.EctoPartition.Gen.Migration do
 
     unless interval in ~w(day week month), do: Mix.raise("--interval must be day, week or month")
     if premake < 0, do: Mix.raise("--premake must be 0 or more")
-  end
-
-  defp timestamp do
-    {{y, m, d}, {hh, mm, ss}} = :calendar.universal_time()
-    :io_lib.format("~4..0B~2..0B~2..0B~2..0B~2..0B~2..0B", [y, m, d, hh, mm, ss]) |> to_string()
   end
 
   embed_template(:migration, """
