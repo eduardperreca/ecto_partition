@@ -670,6 +670,29 @@ defmodule EctoPartitionTest do
     end
   end
 
+  test ":timeout ends a run stuck in before_drop and frees the lock" do
+    create_events("timestamptz")
+
+    EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 1]],
+      now: ~U[2026-01-10 00:00:00Z]
+    )
+
+    table = [table: "events", interval: :month, premake: 0, retention: {1, :month}]
+    hook = fn _repo, _p -> Process.sleep(600) end
+
+    capture_log(fn ->
+      assert_raise DBConnection.ConnectionError, fn ->
+        EctoPartition.maintain(Repo, [Keyword.put(table, :before_drop, hook)],
+          now: ~U[2026-03-01 00:00:00Z],
+          timeout: 200
+        )
+      end
+    end)
+
+    assert [%{dropped: ["events_p2026_01"]}] =
+             EctoPartition.maintain(Repo, [table], now: ~U[2026-03-01 00:00:00Z], lock_wait: 100)
+  end
+
   test "a concurrent detach waiting for queries is not cut off by the repo's timeout" do
     create_events("timestamptz")
 
