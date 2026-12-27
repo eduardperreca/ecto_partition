@@ -546,6 +546,44 @@ defmodule EctoPartitionTest do
              EctoPartition.maintain(Repo, [table], now: ~U[2026-12-26 10:00:00Z])
   end
 
+  test "split_default refuses a table with foreign keys to it or triggers" do
+    Repo.query!(
+      "CREATE TABLE events (id bigint, at timestamptz NOT NULL, PRIMARY KEY (id, at)) PARTITION BY RANGE (at)"
+    )
+
+    Repo.query!("CREATE TABLE events_default PARTITION OF events DEFAULT")
+
+    Repo.query!(
+      "CREATE TABLE comments (event_id bigint, event_at timestamptz, FOREIGN KEY (event_id, event_at) REFERENCES events ON DELETE CASCADE)"
+    )
+
+    Repo.query!("INSERT INTO events VALUES (1, '2027-01-15 00:00:00+00')")
+    Repo.query!("INSERT INTO comments VALUES (1, '2027-01-15 00:00:00+00')")
+    table = [table: "events", interval: :month]
+
+    assert_raise ArgumentError, ~r/referenced by a foreign key or has triggers/, fn ->
+      EctoPartition.split_default(Repo, table, ~D[2027-01-01])
+    end
+
+    assert %{rows: [[1]]} = Repo.query!("SELECT count(*) FROM comments")
+    Repo.query!("DROP TABLE comments")
+
+    Repo.query!(
+      "CREATE FUNCTION events_noop() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'"
+    )
+
+    Repo.query!(
+      "CREATE TRIGGER noop AFTER DELETE ON events FOR EACH ROW EXECUTE FUNCTION events_noop()"
+    )
+
+    assert_raise ArgumentError, ~r/has triggers/, fn ->
+      EctoPartition.split_default(Repo, table, ~D[2027-01-01])
+    end
+  after
+    Repo.query!("DROP TABLE IF EXISTS comments")
+    Repo.query!("DROP FUNCTION IF EXISTS events_noop CASCADE")
+  end
+
   test "split_default with integer ranges" do
     Repo.query!("CREATE TABLE events (id bigint NOT NULL) PARTITION BY RANGE (id)")
     Repo.query!("CREATE TABLE events_default PARTITION OF events DEFAULT")
