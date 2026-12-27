@@ -1,7 +1,7 @@
 defmodule EctoPartition.MixProject do
   use Mix.Project
 
-  @version "0.4.1"
+  @version "0.4.2"
   @source_url "https://github.com/eduardperreca/ecto_partition"
 
   def project do
@@ -11,7 +11,7 @@ defmodule EctoPartition.MixProject do
       elixir: "~> 1.17",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
-      dialyzer: [plt_add_apps: [:mix], plt_local_path: "priv/plts", plt_core_path: "priv/plts"],
+      dialyzer: [plt_add_apps: [:mix], plt_local_path: "_build/plts", plt_core_path: "_build/plts"],
       description:
         "Create and drop time-range partitions of Postgres tables from your Ecto app. Like pg_partman, without the extension.",
       package: [

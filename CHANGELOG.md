@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2 - 2026-12-27
+
+- Smaller package: Dialyzer files from development were included by mistake.
+
 ## 0.4.1 - 2026-12-27
 
 - Guides for the common tasks, and a main page with the public API.
