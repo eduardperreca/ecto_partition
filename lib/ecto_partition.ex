@@ -30,15 +30,15 @@ defmodule EctoPartition do
 
     * `:table` - the partitioned parent table, optionally schema-qualified
       (`"audit.events"`). Required.
-    * `:interval` - `:day`, `:week` (ISO weeks, starting Monday) or `:month`
-      for time columns, or `{:integer, size}` for an integer column such as
+    * `:interval` - `:day`, `:week` (ISO weeks, starting Monday), `:month` or
+      `:year` for time columns, or `{:integer, size}` for an integer column such as
       `id`. Integer ranges are `size` wide and start at multiples of it; the
       current range is the one holding the largest key, and `:premake` ranges
       are created after it. Integer ranges take no `:retention`. Required.
     * `:column` - the partition key column. Optional. When given, maintenance
       raises if the table is not `PARTITION BY RANGE (column)`.
     * `:premake` - how many periods after the current one to create. Default `3`.
-    * `:retention` - `{n, :day | :week | :month}`. Partitions whose upper bound
+    * `:retention` - `{n, :day | :week | :month | :year}`. Partitions whose upper bound
       is older than `now - n units` are removed. Default `nil` (keep everything).
     * `:retention_action` - `:drop` (default), `:detach` or
       `:detach_concurrently`. Detached partitions stay in the database as
@@ -85,7 +85,7 @@ defmodule EctoPartition do
   use GenServer
   require Logger
 
-  @intervals [:day, :week, :month]
+  @intervals [:day, :week, :month, :year]
 
   @typedoc """
   A partition. `:from` is included and `:to` is not. They are `DateTime`s, or integers
@@ -863,6 +863,7 @@ defmodule EctoPartition do
   defp period_start(date, :day), do: date
   defp period_start(date, :week), do: Date.beginning_of_week(date, :monday)
   defp period_start(date, :month), do: Date.beginning_of_month(date)
+  defp period_start(date, :year), do: %{date | month: 1, day: 1}
 
   defp next(int, {:integer, size}), do: int + size
   defp next(date, interval), do: Date.shift(date, [{interval, 1}])
@@ -870,6 +871,7 @@ defmodule EctoPartition do
   defp suffix(int, {:integer, _size}), do: Integer.to_string(int)
   defp suffix(date, :day), do: Calendar.strftime(date, "%Y_%m_%d")
   defp suffix(date, :month), do: Calendar.strftime(date, "%Y_%m")
+  defp suffix(date, :year), do: Calendar.strftime(date, "%Y")
 
   defp suffix(date, :week) do
     {year, week} = :calendar.iso_week_number(Date.to_erl(date))
@@ -901,7 +903,7 @@ defmodule EctoPartition do
 
     check!(
       t.interval in @intervals or match?({:integer, n} when is_integer(n) and n > 0, t.interval),
-      ":interval must be :day, :week, :month or {:integer, size}"
+      ":interval must be :day, :week, :month, :year or {:integer, size}"
     )
 
     check!(
@@ -918,7 +920,7 @@ defmodule EctoPartition do
 
     check!(
       valid_retention?(t.retention),
-      ":retention must be nil or {n, :day | :week | :month} with n > 0"
+      ":retention must be nil or {n, :day | :week | :month | :year} with n > 0"
     )
 
     check!(valid_backfill?(t), ":backfill must be a boolean and needs :retention")

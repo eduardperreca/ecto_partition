@@ -117,17 +117,17 @@ Per table:
 | Option | Default | |
 |---|---|---|
 | `table` | required | Parent table, optionally schema-qualified (`"audit.events"`). |
-| `interval` | required | `:day`, `:week` (ISO weeks, Monday to Monday), `:month`, or `{:integer, size}` for an integer key. See [Integer ranges](#integer-ranges). |
+| `interval` | required | `:day`, `:week` (ISO weeks, Monday to Monday), `:month`, `:year`, or `{:integer, size}` for an integer key. See [Integer ranges](#integer-ranges). |
 | `column` | `nil` | If set, maintenance raises unless the table is `PARTITION BY RANGE (column)`. |
 | `premake` | `3` | Periods to create after the current one. |
-| `retention` | `nil` | `{n, :day \| :week \| :month}`. Partitions whose upper bound is older than `now - n` are removed. |
+| `retention` | `nil` | `{n, :day \| :week \| :month \| :year}`. Partitions whose upper bound is older than `now - n` are removed. |
 | `retention_action` | `:drop` | `:drop`, `:detach` (keeps the data as a standalone table) or `:detach_concurrently`. See [Detaching without blocking](#detaching-without-blocking). |
 | `before_drop` | `nil` | `fn repo, partition -> ... end` or `{mod, fun, args}`, called before a partition is dropped or detached. Return `:ok` to go ahead; anything else keeps it. See [Archiving](#archiving-before-dropping). |
 | `backfill` | `false` | Also create missing partitions for past periods inside the retention window, for late rows or after an outage. Needs `retention`. |
 
 For the process: `repo`, `tables`, `every` (ms, default one hour), `lock_timeout` (ms, default 5000, 0 for none), `timeout` (ms one transaction may take, default the repo's `:timeout`), `name`. To run two of them, give each an `id` with `Supervisor.child_spec/2`.
 
-Partitions are named `events_p2026_12`, `events_p2026w52` and `events_p2026_12_26`. Names that would go over Postgres's 63-byte limit get a shortened table part and a hash. Bounds are UTC midnights, so a `:day` partition holds one UTC day. They work for `timestamptz`, `timestamp` (stored as UTC, as Ecto does) and `date` columns, and for a key that is an expression on one of them.
+Partitions are named `events_p2026`, `events_p2026_12`, `events_p2026w52` and `events_p2026_12_26`. Names that would go over Postgres's 63-byte limit get a shortened table part and a hash. Bounds are UTC midnights, so a `:day` partition holds one UTC day. They work for `timestamptz`, `timestamp` (stored as UTC, as Ecto does) and `date` columns, and for a key that is an expression on one of them.
 
 ## Integer ranges
 
@@ -247,7 +247,7 @@ pg_partman is the standard tool and does much more. But it is an extension: on m
 
 ## Not supported yet
 
-- List and hash partitioning, sub-partitioning, and time intervals other than day, week and month ([yearly is open](https://github.com/eduardperreca/ecto_partition/issues/4)).
+- List and hash partitioning, sub-partitioning, and time intervals other than day, week, month and year.
 - Filling gaps in the past without `retention` (there is no window to fill).
 
 ## Contributing

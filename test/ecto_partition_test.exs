@@ -37,6 +37,32 @@ defmodule EctoPartitionTest do
     Repo.query!("INSERT INTO events VALUES (1, '2027-02-28 23:59:59+00')")
   end
 
+  test "yearly partitions, with retention and backfill in years" do
+    create_events("timestamptz")
+    table = [table: "events", column: :at, interval: :year, premake: 1]
+
+    # From a leap day, which other years do not have.
+    assert [%{created: ["events_p2024", "events_p2025"], dropped: []}] =
+             EctoPartition.maintain(Repo, [table], now: ~U[2024-02-29 10:00:00Z])
+
+    assert [
+             %{from: ~U[2024-01-01 00:00:00.000000Z], to: ~U[2025-01-01 00:00:00.000000Z]},
+             %{from: ~U[2025-01-01 00:00:00.000000Z], to: ~U[2026-01-01 00:00:00.000000Z]}
+           ] = EctoPartition.list(Repo, "events")
+
+    Repo.query!("INSERT INTO events VALUES (1, '2025-12-31 23:59:59+00')")
+
+    # Cutoff is 2026-12-26: 2024 and 2025 are entirely older than that.
+    table = Keyword.merge(table, retention: {2, :year}, backfill: true)
+
+    assert [
+             %{
+               created: ["events_p2026", "events_p2027", "events_p2028", "events_p2029"],
+               dropped: ["events_p2024", "events_p2025"]
+             }
+           ] = EctoPartition.maintain(Repo, [table], now: ~U[2028-12-26 10:00:00Z])
+  end
+
   test "weekly partitions on a timestamp column use ISO weeks" do
     create_events("timestamp")
     table = [table: "events", interval: :week, premake: 2]
