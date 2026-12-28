@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Added
+
+- `mix ecto_partition.gen.migration --type` sets the type of the partition column: `utc_datetime_usec` (default), `utc_datetime`, `naive_datetime`, `naive_datetime_usec` or `date`.
+
 Changed
 
 - `mix ecto_partition.install` writes the child spec without brackets around the options.

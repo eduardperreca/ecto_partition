@@ -7,6 +7,7 @@ defmodule Mix.Tasks.EctoPartition.Gen.Migration do
 
       mix ecto_partition.gen.migration events
       mix ecto_partition.gen.migration events --column inserted_at --interval month --premake 3
+      mix ecto_partition.gen.migration events --column day --type date
 
   The table gets a `bigserial` id and the partition column, both in the
   primary key. Add your own columns to the generated file.
@@ -14,6 +15,9 @@ defmodule Mix.Tasks.EctoPartition.Gen.Migration do
   ## Options
 
     * `--column` - the partition column. Default `inserted_at`.
+    * `--type` - the type of the partition column: `utc_datetime_usec`,
+      `utc_datetime`, `naive_datetime`, `naive_datetime_usec` or `date`.
+      Default `utc_datetime_usec`.
     * `--interval` - `day`, `week` or `month`. Default `month`.
     * `--premake` - periods to create after the current one. Default `3`.
     * `-r`, `--repo` - the repo. Default: the app's `:ecto_repos`.
@@ -25,8 +29,11 @@ defmodule Mix.Tasks.EctoPartition.Gen.Migration do
 
   import Mix.Generator
 
+  @types ~w(utc_datetime_usec utc_datetime naive_datetime naive_datetime_usec date)
+
   @switches [
     column: :string,
+    type: :string,
     interval: :string,
     premake: :integer,
     repo: [:string, :keep],
@@ -43,10 +50,9 @@ defmodule Mix.Tasks.EctoPartition.Gen.Migration do
         _ -> Mix.raise("expected the table name, e.g. mix ecto_partition.gen.migration events")
       end
 
-    column = opts[:column] || "inserted_at"
-    interval = opts[:interval] || "month"
-    premake = opts[:premake] || 3
-    validate!(table, column, interval, premake)
+    defaults = [column: "inserted_at", type: "utc_datetime_usec", interval: "month", premake: 3]
+    [column, type, interval, premake] = for {key, value} <- defaults, do: opts[key] || value
+    validate!(table, column, type, interval, premake)
 
     for repo <- Mix.Ecto.parse_repo(args) do
       Mix.Ecto.ensure_repo(repo, args)
@@ -67,6 +73,7 @@ defmodule Mix.Tasks.EctoPartition.Gen.Migration do
           mod: mod,
           table: table,
           column: column,
+          type: type,
           interval: interval,
           premake: premake
         )
@@ -76,11 +83,12 @@ defmodule Mix.Tasks.EctoPartition.Gen.Migration do
     end
   end
 
-  defp validate!(table, column, interval, premake) do
+  defp validate!(table, column, type, interval, premake) do
     for name <- [table, column], not Regex.match?(~r/^[a-z_][a-z0-9_]*$/, name) do
       Mix.raise("#{inspect(name)} is not a plain lowercase identifier")
     end
 
+    unless type in @types, do: Mix.raise("--type must be one of: #{Enum.join(@types, ", ")}")
     unless interval in ~w(day week month), do: Mix.raise("--interval must be day, week or month")
     if premake < 0, do: Mix.raise("--premake must be 0 or more")
   end
@@ -92,7 +100,7 @@ defmodule Mix.Tasks.EctoPartition.Gen.Migration do
     def up do
       create table(:<%= @table %>, primary_key: false, options: "PARTITION BY RANGE (<%= @column %>)") do
         add :id, :bigserial, primary_key: true
-        add :<%= @column %>, :utc_datetime_usec, primary_key: true
+        add :<%= @column %>, :<%= @type %>, primary_key: true
       end
 
       # Create the first partitions now, so inserts work before the app starts.

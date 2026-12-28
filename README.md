@@ -22,7 +22,7 @@ With [Igniter](https://hexdocs.pm/igniter), `mix igniter.install ecto_partition`
 mix ecto_partition.gen.migration events --column inserted_at --interval month
 ```
 
-or write it yourself. The partition column has to be part of the primary key.
+(add `--type` if the column is not a `utc_datetime_usec`) or write it yourself. The partition column has to be part of the primary key.
 
 ```elixir
 defmodule MyApp.Repo.Migrations.CreateEvents do
