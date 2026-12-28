@@ -34,6 +34,13 @@ end
 Call `MyApp.PartitionAlerts.attach()` when your application starts. The other events are
 in `EctoPartition.maintain/3`.
 
+To look at the partitions and the last run of each table, add
+`EctoPartition.DashboardPage` to Phoenix LiveDashboard:
+
+```elixir
+live_dashboard "/dashboard", additional_pages: [partitions: EctoPartition.DashboardPage]
+```
+
 ## With Oban
 
 To run maintenance as a job, leave the child spec out and call `EctoPartition.maintain/3`:

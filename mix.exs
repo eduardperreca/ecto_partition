@@ -12,7 +12,7 @@ defmodule EctoPartition.MixProject do
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       dialyzer: [
-        plt_add_apps: [:mix],
+        plt_add_apps: [:mix, :phoenix_live_dashboard],
         plt_local_path: "_build/plts",
         plt_core_path: "_build/plts"
       ],
@@ -48,6 +48,8 @@ defmodule EctoPartition.MixProject do
       {:postgrex, ">= 0.17.0"},
       {:telemetry, "~> 1.0"},
       {:igniter, "~> 0.9", optional: true},
+      {:phoenix_live_dashboard, "~> 0.8", optional: true},
+      {:lazy_html, ">= 0.1.0", only: :test},
       {:ex_doc, ">= 0.0.0", only: :dev, runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}

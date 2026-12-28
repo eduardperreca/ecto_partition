@@ -214,6 +214,16 @@ defmodule MyApp.PartitionAlerts do
 end
 ```
 
+## LiveDashboard
+
+If your app has [Phoenix LiveDashboard](https://hex.pm/packages/phoenix_live_dashboard), add a page to it in the router:
+
+```elixir
+live_dashboard "/dashboard", additional_pages: [partitions: EctoPartition.DashboardPage]
+```
+
+For each table of the running `EctoPartition` processes it shows the partitions with their bounds and estimated rows, the last run, the next partition to be created and the next to be removed, and the periods the last run skipped. Tables maintained only by calling `maintain/3`, for example from Oban, are not listed.
+
 ## DEFAULT partitions
 
 If the table has a `DEFAULT` partition, Postgres will not create a partition for a range that has rows in it. EctoPartition checks first: it skips that period, logs a warning, lists it under `skipped` and carries on with the other periods and retention. To fix it, move that period's rows into a new partition:

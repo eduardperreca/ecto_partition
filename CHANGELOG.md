@@ -4,6 +4,7 @@
 
 Added
 
+- `EctoPartition.DashboardPage`, a Phoenix LiveDashboard page: for each maintained table the partitions with bounds and row estimates, the last run, the next partition to be created and removed, and what the last run skipped. `phoenix_live_dashboard` is an optional dependency.
 - `interval: :year` for tables with few rows, with partitions named `events_p2026`, and `retention: {n, :year}`.
 - `mix ecto_partition.gen.migration --type` sets the type of the partition column: `utc_datetime_usec` (default), `utc_datetime`, `naive_datetime`, `naive_datetime_usec` or `date`.
 
