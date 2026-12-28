@@ -50,22 +50,11 @@ defmodule Mix.Tasks.EctoPartition.Status do
 
       rows =
         for {p, [size]} <- Enum.zip(partitions, sizes) do
-          [p.name, bound(p, :from), bound(p, :to), size]
+          [p.name, EctoPartition.format_bound(p, :from), EctoPartition.format_bound(p, :to), size]
         end
 
       Mix.shell().info("#{table} (#{length(partitions)} partitions, bounds in UTC)")
       Enum.each(align(rows), &Mix.shell().info("  " <> &1))
-    end
-  end
-
-  defp bound(%{default: true}, :from), do: "DEFAULT"
-  defp bound(%{default: true}, :to), do: ""
-
-  defp bound(p, key) do
-    case Map.fetch!(p, key) do
-      nil -> "unbounded"
-      int when is_integer(int) -> Integer.to_string(int)
-      datetime -> Calendar.strftime(datetime, "%Y-%m-%d %H:%M")
     end
   end
 

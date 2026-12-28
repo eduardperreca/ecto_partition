@@ -25,6 +25,7 @@ defmodule EctoPartition do
     * `split_default/4` - move rows out of a `DEFAULT` partition
     * `mix ecto_partition.gen.migration` - generate a partitioned table
     * `mix ecto_partition.status` - print partitions and sizes
+    * `EctoPartition.DashboardPage` - a Phoenix LiveDashboard page
 
   ## Table options
 
@@ -86,6 +87,9 @@ defmodule EctoPartition do
   require Logger
 
   @intervals [:day, :week, :month, :year]
+
+  # Process dictionary key for what the dashboard page shows.
+  @status {__MODULE__, :status}
 
   @typedoc """
   A partition. `:from` is included and `:to` is not. They are `DateTime`s, or integers
@@ -331,6 +335,110 @@ defmodule EctoPartition do
       )
 
     moved
+  end
+
+  @doc false
+  # For DashboardPage: the tables of every EctoPartition process on this node.
+  # The processes keep their status in their dictionary, which can be read
+  # while they are busy with a long run.
+  # ponytail: scans all processes, register them if that gets slow.
+  def overview(now \\ DateTime.utc_now()) do
+    for pid <- Process.list(),
+        {:dictionary, dictionary} <- [Process.info(pid, :dictionary)],
+        {_key, status} <- [List.keyfind(dictionary, @status, 0)],
+        table <- status.tables do
+      t = normalize!(table)
+      run = status.runs[table]
+
+      Map.merge(
+        %{repo: status.repo, table: t.table, last_run: run},
+        describe(status.repo, t, run, now)
+      )
+    end
+  end
+
+  defp describe(repo, t, run, now) do
+    key = partition_key!(repo, t)
+    partitions = list(repo, t.table)
+    {first, last} = first_and_last(repo, t, key, now)
+    skipped = if run, do: run.skipped, else: []
+
+    %{
+      error: nil,
+      partitions: put_rows(repo, partitions),
+      next_created: next_created(t, partitions, skipped, first, last),
+      next_removed: next_removed(t, partitions, now)
+    }
+  rescue
+    # One broken table does not hide the others.
+    e -> %{error: Exception.message(e), partitions: [], next_created: nil, next_removed: nil}
+  end
+
+  # The planner's estimate: -1 if never analyzed (0 before Postgres 14).
+  defp put_rows(repo, partitions) do
+    %{rows: rows} =
+      repo.query!(
+        "SELECT c.reltuples::bigint FROM unnest($1::text[]) WITH ORDINALITY AS u(n, i) " <>
+          "JOIN pg_class c ON c.oid = n::regclass ORDER BY i",
+        [Enum.map(partitions, & &1.name)]
+      )
+
+    Enum.zip_with(partitions, rows, fn p, [rows] -> Map.put(p, :rows, rows) end)
+  end
+
+  # The first period without a partition, and when maintenance creates it:
+  # :now for the next run, or the date or key that brings it within :premake.
+  # ponytail: walks one period at a time over what already exists.
+  defp next_created(t, partitions, skipped, from, last) do
+    to = next(from, t.interval)
+    name = partition_name(t.table, suffix(from, t.interval))
+    covering = Enum.filter(partitions, &overlaps?(&1, bound(from), bound(to)))
+
+    cond do
+      # Covered up to MAXVALUE.
+      Enum.any?(covering, &(&1.to == nil)) -> nil
+      covering != [] or name in skipped -> next_created(t, partitions, skipped, to, last)
+      not before?(bound(last), bound(from)) -> {name, :now}
+      true -> {name, premake_start(from, t)}
+    end
+  end
+
+  defp premake_start(from, %{interval: {:integer, size}} = t), do: from - t.premake * size
+  defp premake_start(from, t), do: Date.shift(from, [{t.interval, -t.premake}])
+
+  defp next_removed(%{retention: nil}, _partitions, _now), do: nil
+
+  defp next_removed(t, partitions, now) do
+    bounded = Enum.filter(partitions, &is_struct(&1.to, DateTime))
+    p = Enum.min_by(bounded, & &1.to, DateTime, fn -> nil end)
+
+    cond do
+      p == nil -> nil
+      expired(t, [p], now) != [] -> {p.name, :now}
+      true -> {p.name, expiry(t, p)}
+    end
+  end
+
+  # The first day on which the partition is expired. Shifting by months and back
+  # does not always give the same day (August 31 plus 6 months), so it is searched.
+  defp expiry(%{retention: {n, unit}} = t, p) do
+    p.to
+    |> DateTime.shift([{unit, n}])
+    |> Stream.iterate(&DateTime.shift(&1, day: 1))
+    |> Enum.find(&(expired(t, [p], &1) != []))
+    |> DateTime.to_date()
+  end
+
+  @doc false
+  def format_bound(%{default: true}, :from), do: "DEFAULT"
+  def format_bound(%{default: true}, :to), do: ""
+
+  def format_bound(p, key) do
+    case Map.fetch!(p, key) do
+      nil -> "unbounded"
+      int when is_integer(int) -> Integer.to_string(int)
+      datetime -> Calendar.strftime(datetime, "%Y-%m-%d %H:%M")
+    end
   end
 
   defp maintain_table(repo, t, now, opts) do
@@ -971,6 +1079,7 @@ defmodule EctoPartition do
     check!(is_integer(opts[:every]) and opts[:every] > 0, ":every must be a positive integer")
     # Validate now so a bad config fails at boot, not an hour later.
     Enum.each(opts[:tables], &normalize!/1)
+    Process.put(@status, %{repo: opts[:repo], tables: opts[:tables], runs: %{}})
     {:ok, Map.new(opts), {:continue, :maintain}}
   end
 
@@ -985,20 +1094,31 @@ defmodule EctoPartition do
     # One table at a time, so a broken table does not stop the others.
     for table <- state.tables do
       try do
-        maintain(
-          state.repo,
-          [table],
-          state |> Map.take([:lock_timeout, :timeout]) |> Map.to_list()
-        )
+        [%{skipped: skipped}] =
+          maintain(
+            state.repo,
+            [table],
+            state |> Map.take([:lock_timeout, :timeout]) |> Map.to_list()
+          )
+
+        put_run(table, nil, skipped)
       rescue
         e ->
           Logger.error(
             "ecto_partition: maintenance of #{table[:table]} failed: " <> Exception.message(e)
           )
+
+          put_run(table, Exception.message(e), [])
       end
     end
 
     Process.send_after(self(), :maintain, state.every)
     state
+  end
+
+  # Read by overview/1.
+  defp put_run(table, error, skipped) do
+    run = %{at: DateTime.utc_now(), error: error, skipped: skipped}
+    Process.put(@status, put_in(Process.get(@status).runs[table], run))
   end
 end
