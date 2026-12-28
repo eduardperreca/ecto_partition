@@ -21,6 +21,7 @@ if Code.ensure_loaded?(Igniter) do
     alias Igniter.Libs.Ecto, as: EctoLib
     alias Igniter.Project.Application, as: ProjectApplication
     alias Igniter.Project.Module, as: ProjectModule
+    alias Sourceror.Zipper
 
     @impl Igniter.Mix.Task
     def info(_argv, _composing_task) do
@@ -42,10 +43,7 @@ if Code.ensure_loaded?(Igniter) do
 
       if repo do
         igniter
-        |> ProjectApplication.add_new_child(
-          {EctoPartition, repo: repo, tables: []},
-          after: [repo]
-        )
+        |> add_child(repo)
         |> Igniter.add_notice("""
         EctoPartition was added to your supervision tree with no tables.
         Add them to :tables, for example:
@@ -57,6 +55,27 @@ if Code.ensure_loaded?(Igniter) do
       else
         Igniter.add_issue(igniter, "No Ecto repo found. Create one first, then run this again.")
       end
+    end
+
+    # Igniter writes the options in brackets, {EctoPartition, [repo: ...]}. Adding
+    # the same child again only runs the updater, which unwraps them. A child
+    # that was there before does not match, and is left as it is.
+    defp add_child(igniter, repo) do
+      opts = [repo: repo, tables: []]
+
+      unwrap = fn zipper ->
+        with list when is_list(list) <- zipper.node,
+             true <- Sourceror.to_string(list) == inspect(opts),
+             %Zipper{node: {:__block__, _, [^list]}} = block <- Zipper.up(zipper) do
+          {:ok, Zipper.replace(block, list)}
+        else
+          _ -> {:ok, zipper}
+        end
+      end
+
+      igniter
+      |> ProjectApplication.add_new_child({EctoPartition, opts}, after: [repo])
+      |> ProjectApplication.add_new_child({EctoPartition, opts}, opts_updater: unwrap)
     end
   end
 else

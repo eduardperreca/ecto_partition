@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Changed
+
+- `mix ecto_partition.install` writes the child spec without brackets around the options.
+
 ## 0.4.2 - 2026-12-27
 
 - Smaller package: Dialyzer files from development were included by mistake.

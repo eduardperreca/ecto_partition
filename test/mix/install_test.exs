@@ -26,8 +26,38 @@ defmodule Mix.Tasks.EctoPartition.InstallTest do
     |> Igniter.compose_task("ecto_partition.install", [])
     |> assert_has_patch("lib/test/application.ex", """
     5 - |    children = [Test.Repo, TestWeb.Endpoint]
-      5 + |    children = [Test.Repo, {EctoPartition, [repo: Test.Repo, tables: []]}, TestWeb.Endpoint]
+      5 + |    children = [Test.Repo, {EctoPartition, repo: Test.Repo, tables: []}, TestWeb.Endpoint]
     """)
+  end
+
+  test "leaves an existing child spec alone" do
+    files =
+      Map.update!(@files, "lib/test/application.ex", fn source ->
+        String.replace(
+          source,
+          "TestWeb.Endpoint",
+          "{EctoPartition, [repo: Test.Repo, tables: [[table: :a]]]}"
+        )
+      end)
+
+    test_project(files: files)
+    |> Igniter.compose_task("ecto_partition.install", [])
+    |> assert_unchanged("lib/test/application.ex")
+  end
+
+  test "warns once when there is no children list" do
+    files =
+      Map.update!(@files, "lib/test/application.ex", fn source ->
+        String.replace(source, "[Test.Repo, TestWeb.Endpoint]", "children()")
+      end)
+
+    igniter =
+      test_project(files: files)
+      |> Igniter.compose_task("ecto_partition.install", [])
+      |> Igniter.prepare_for_write()
+
+    assert [warning] = igniter.warnings
+    assert warning =~ "{EctoPartition, [repo: Test.Repo, tables: []]}"
   end
 
   test "reports a missing repo" do
