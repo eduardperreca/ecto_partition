@@ -986,6 +986,39 @@ defmodule EctoPartitionTest do
     end
   end
 
+  @tag :tmp_dir
+  test "mix ecto_partition.gen.migration --type sets the column type", %{tmp_dir: dir} do
+    Mix.shell(Mix.Shell.Process)
+    on_exit(fn -> Mix.shell(Mix.Shell.IO) end)
+
+    for {type, pg_type} <- [
+          {"utc_datetime", "timestamp(0) without time zone"},
+          {"naive_datetime", "timestamp(0) without time zone"},
+          {"naive_datetime_usec", "timestamp without time zone"},
+          {"date", "date"}
+        ] do
+      path = Path.join(dir, type)
+      args = ["events", "--type", type, "-r", inspect(Repo), "--migrations-path", path]
+      [file] = Mix.Tasks.EctoPartition.Gen.Migration.run(args)
+      assert File.read!(file) =~ "add :inserted_at, :#{type}, primary_key: true"
+
+      Ecto.Migrator.run(Repo, path, :up, all: true, log: false)
+
+      assert %{rows: [[^pg_type]]} =
+               Repo.query!(
+                 "SELECT format_type(atttypid, atttypmod) FROM pg_attribute " <>
+                   "WHERE attrelid = 'events'::regclass AND attname = 'inserted_at'"
+               )
+
+      Repo.query!("INSERT INTO events (inserted_at) VALUES (now() AT TIME ZONE 'UTC')")
+      Ecto.Migrator.run(Repo, path, :down, all: true, log: false)
+    end
+
+    assert_raise Mix.Error, ~r/--type must be one of/, fn ->
+      Mix.Tasks.EctoPartition.Gen.Migration.run(["events", "--type", "string"])
+    end
+  end
+
   test "mix ecto_partition.status" do
     create_events("timestamptz")
     Repo.query!("CREATE TABLE events_default PARTITION OF events DEFAULT")

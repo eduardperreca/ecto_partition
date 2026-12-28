@@ -24,7 +24,9 @@ mix ecto_partition.gen.migration events --column inserted_at --interval month
 ```
 
 Add your columns to the migration it writes, then run `mix ecto.migrate`. The
-migration also creates the first partitions, so inserts work right away.
+migration also creates the first partitions, so inserts work right away. The partition
+column is a `utc_datetime_usec`; pass `--type date` or `--type naive_datetime`, for
+example, if yours is not.
 
 If the table already exists and has data, follow
 [Converting an existing table](converting-a-table.md) instead.
