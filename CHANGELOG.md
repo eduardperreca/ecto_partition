@@ -4,6 +4,7 @@
 
 Added
 
+- `interval: :year` for tables with few rows, with partitions named `events_p2026`, and `retention: {n, :year}`.
 - `mix ecto_partition.gen.migration --type` sets the type of the partition column: `utc_datetime_usec` (default), `utc_datetime`, `naive_datetime`, `naive_datetime_usec` or `date`.
 
 Changed

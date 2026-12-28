@@ -18,7 +18,7 @@ defmodule Mix.Tasks.EctoPartition.Gen.Migration do
     * `--type` - the type of the partition column: `utc_datetime_usec`,
       `utc_datetime`, `naive_datetime`, `naive_datetime_usec` or `date`.
       Default `utc_datetime_usec`.
-    * `--interval` - `day`, `week` or `month`. Default `month`.
+    * `--interval` - `day`, `week`, `month` or `year`. Default `month`.
     * `--premake` - periods to create after the current one. Default `3`.
     * `-r`, `--repo` - the repo. Default: the app's `:ecto_repos`.
     * `--migrations-path` - where to write the file. Default: the repo's
@@ -89,7 +89,10 @@ defmodule Mix.Tasks.EctoPartition.Gen.Migration do
     end
 
     unless type in @types, do: Mix.raise("--type must be one of: #{Enum.join(@types, ", ")}")
-    unless interval in ~w(day week month), do: Mix.raise("--interval must be day, week or month")
+
+    unless interval in ~w(day week month year),
+      do: Mix.raise("--interval must be day, week, month or year")
+
     if premake < 0, do: Mix.raise("--premake must be 0 or more")
   end
 

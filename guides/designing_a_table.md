@@ -57,6 +57,7 @@ you won't notice. With hundreds, add the time to the query when you have it.
 | Interval | Good for |
 | --- | --- |
 | `:month` | Most tables. A year is 12 partitions |
+| `:year` | Tables with few rows, kept for years |
 | `:week` | Retention counted in weeks |
 | `:day` | Very large tables, or a retention of a few days |
 | `{:integer, size}` | Tables ordered by a growing id. No retention |
