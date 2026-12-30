@@ -24,6 +24,8 @@ defmodule EctoPartition do
     * `list/2` - the partitions of a table, with their bounds
     * `split_default/4` - move rows out of a `DEFAULT` partition
     * `mix ecto_partition.gen.migration` - generate a partitioned table
+    * `mix ecto_partition.gen.convert` - generate the migrations that partition
+      an existing table
     * `mix ecto_partition.status` - print partitions and sizes
     * `EctoPartition.DashboardPage` - a Phoenix LiveDashboard page
 
@@ -1036,6 +1038,13 @@ defmodule EctoPartition do
 
   defp next(int, {:integer, size}), do: int + size
   defp next(date, interval), do: Date.shift(date, [{interval, 1}])
+
+  @doc false
+  # For gen.convert: the first period start on or after the date.
+  def next_start(date, interval) do
+    start = period_start(date, interval)
+    if start == date, do: date, else: next(start, interval)
+  end
 
   defp suffix(int, {:integer, _size}), do: Integer.to_string(int)
   defp suffix(date, :day), do: Calendar.strftime(date, "%Y_%m_%d")

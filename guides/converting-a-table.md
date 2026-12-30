@@ -5,6 +5,16 @@ rows and with only a few milliseconds of exclusive lock. The old table becomes
 the first partition, holding everything before a split point; EctoPartition
 creates the partitions after it.
 
+```
+mix ecto_partition.gen.convert events --column inserted_at --interval month
+```
+
+writes the two migrations below for your table, with its own indexes, foreign keys,
+checks, sequences and grants. It reads them from the database it connects to, usually
+your development one, so check that production has the same. Read the files, and try them
+on a copy of production first. The rest of this guide explains what they do, for writing
+them by hand.
+
 It assumes a table made by a normal Ecto migration: a `bigserial` `id` primary
 key and a `NOT NULL` `inserted_at`. Adjust names to your table.
 

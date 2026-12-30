@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Added
+
+- `mix ecto_partition.gen.convert` writes the two migrations of the conversion guide for an existing table, with its indexes, foreign keys, checks, sequences and grants. It stops and lists the reasons when something would not follow the table, such as triggers, views or foreign keys pointing to it.
+
 ## 0.7.0 - 2026-12-30
 
 Changed

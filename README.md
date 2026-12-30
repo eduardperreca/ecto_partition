@@ -264,7 +264,11 @@ Creating any partition while a `DEFAULT` partition exists makes Postgres scan th
 
 ## Converting an existing table
 
-There is no function for it, but [a guide](guides/converting-a-table.md) does it with two migrations: the old table becomes the first partition, without copying rows and with a few milliseconds of lock. The test suite runs the guide's code.
+```
+mix ecto_partition.gen.convert events --column inserted_at --interval month
+```
+
+writes two migrations for your table. The old table becomes the first partition, without copying rows. The switch locks the table for a moment that does not grow with it: about 50 ms with 500,000 rows on a laptop. If something is in the way, such as a foreign key pointing to the table or a view, it says what and writes nothing. [The guide](guides/converting-a-table.md) explains each step.
 
 ## Why not pg_partman?
 
