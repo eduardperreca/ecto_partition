@@ -6,6 +6,8 @@
 
 Tables like `events`, `logs` and `audit_rows` grow forever, and keeping them partitioned usually means a cron script that someone has to remember to fix. EctoPartition creates next month's partitions and drops last year's from inside your Ecto app, with no Postgres extension.
 
+![Generating a table partitioned by month, then maintenance creating the next partitions and dropping an old one](https://raw.githubusercontent.com/eduardperreca/ecto_partition/main/assets/demo.gif)
+
 ## Quick start
 
 **1. Add the dependency** to `mix.exs`:
