@@ -22,6 +22,7 @@ defmodule EctoPartition do
 
     * `maintain/3` - create and remove partitions now
     * `list/2` - the partitions of a table, with their bounds
+    * `check/3` - what needs attention in a table, for deploys and alerts
     * `split_default/4` - move rows out of a `DEFAULT` partition
     * `mix ecto_partition.gen.migration` - generate a partitioned table
     * `mix ecto_partition.gen.convert` - generate the migrations that partition
@@ -221,6 +222,96 @@ defmodule EctoPartition do
       %{name: name, from: from || int_from, to: to || int_to, default: default}
     end
   end
+
+  @doc """
+  Returns what needs attention in `table`, as messages. An empty list means it is healthy.
+
+      EctoPartition.check(MyApp.Repo, "events", premake: 2)
+      #=> ["1 partition ready after the current one, expected 2"]
+
+  It reports:
+
+    * no partition for the current time, or for the largest key in integer ranges
+    * fewer partitions than `:premake` after that one, without gaps
+    * rows in the `DEFAULT` partition
+    * a partition left detach pending
+
+  It only reads the database, so it also notices that maintenance isn't
+  running at all, which the telemetry events can't tell you.
+  `mix ecto_partition.status --check` does the same from the command line.
+
+  Raises `ArgumentError` if the table is not partitioned by a range of one column.
+
+  ## Options
+
+    * `:premake` - how many partitions must be ready after the current one.
+      Default `1`. Keep it below the `:premake` of your maintenance: when a
+      period starts, one is missing until the next run.
+    * `:now` - the current time. Default `DateTime.utc_now()`.
+  """
+  @spec check(Ecto.Repo.t(), String.t() | atom(), keyword()) :: [String.t()]
+  def check(repo, table, opts \\ []) do
+    opts = Keyword.validate!(opts, now: nil, premake: 1)
+    premake = opts[:premake]
+    check!(is_integer(premake) and premake >= 0, ":premake must be a non-negative integer")
+
+    t = %{table: to_string(table), column: nil, interval: nil}
+    key = partition_key!(repo, t)
+    check!(key.columns == 1, "#{t.table} is partitioned by more than one column")
+
+    pending = pending(repo, t)
+    {defaults, partitions} = repo |> list(t.table) |> Enum.split_with(& &1.default)
+    # Inserts don't reach a partition that is detach pending.
+    partitions = Enum.reject(partitions, &(&1.name in pending))
+
+    check_ready(partitions, position(repo, t, key, partitions, opts[:now]), premake) ++
+      for(
+        %{name: name} <- defaults,
+        %{rows: [[true]]} <- [repo.query!("SELECT EXISTS (SELECT 1 FROM #{name})")],
+        do: "default partition #{name} has rows"
+      ) ++
+      for(name <- pending, do: "#{name} is detach pending")
+  end
+
+  # Where new rows go: the largest key in integer ranges, or the current time.
+  defp position(repo, t, key, partitions, now) do
+    if Enum.any?(partitions, &(is_integer(&1.from) or is_integer(&1.to))) do
+      %{rows: [[max]]} = repo.query!("SELECT max(#{key.expr}) FROM #{quote_name(t.table)}")
+      max || 0
+    else
+      now || DateTime.utc_now()
+    end
+  end
+
+  defp check_ready(partitions, position, premake) do
+    current =
+      Enum.find(partitions, fn p ->
+        (p.from == nil or not before?(position, p.from)) and
+          (p.to == nil or before?(position, p.to))
+      end)
+
+    ready = if current, do: ready_after(partitions, current, premake)
+
+    cond do
+      current == nil -> ["no partition for #{position}"]
+      ready < premake -> ["#{count(ready)} ready after the current one, expected #{premake}"]
+      true -> []
+    end
+  end
+
+  # Counts up to `max` partitions that follow each other without a gap.
+  defp ready_after(_partitions, _current, 0), do: 0
+  defp ready_after(_partitions, %{to: nil}, max), do: max
+
+  defp ready_after(partitions, %{to: to}, max) do
+    case Enum.find(partitions, &(&1.from == to)) do
+      nil -> 0
+      p -> 1 + ready_after(partitions, p, max - 1)
+    end
+  end
+
+  defp count(1), do: "1 partition"
+  defp count(n), do: "#{n} partitions"
 
   @doc """
   Moves the rows of one period out of the table's `DEFAULT` partition into a
@@ -542,13 +633,13 @@ defmodule EctoPartition do
     result
   end
 
-  # Returns the partition key expression, e.g. "inserted_at", and whether it is
-  # a uuid column, whose bounds are written as UUIDs.
+  # Returns the partition key expression, e.g. "inserted_at", whether it is a
+  # uuid column, whose bounds are written as UUIDs, and the number of columns.
   defp partition_key!(repo, t) do
     %{rows: rows} =
       repo.query!(
         """
-        SELECT pg_get_partkeydef(partrelid), coalesce(atttypid = 'uuid'::regtype, false)
+        SELECT pg_get_partkeydef(partrelid), coalesce(atttypid = 'uuid'::regtype, false), partnatts
         FROM pg_partitioned_table
         LEFT JOIN pg_attribute ON attrelid = partrelid AND attnum = partattrs[0]
         WHERE partrelid = $1::text::regclass
@@ -557,7 +648,7 @@ defmodule EctoPartition do
       )
 
     case rows do
-      [["RANGE (" <> rest, uuid]] ->
+      [["RANGE (" <> rest, uuid, columns]] ->
         # Only the last ")": an expression key ends in "))".
         key = binary_part(rest, 0, byte_size(rest) - 1)
 
@@ -571,7 +662,7 @@ defmodule EctoPartition do
           "#{t.table} is partitioned by a uuid, which needs a time :interval"
         )
 
-        %{expr: key, uuid: uuid}
+        %{expr: key, uuid: uuid, columns: columns}
 
       _ ->
         raise ArgumentError, "ecto_partition: #{t.table} is not a range-partitioned table"

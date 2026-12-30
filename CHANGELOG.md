@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+Added
+
+- `mix ecto_partition.status --check` exits with status 1 when a table needs attention: no partition for now, too few ready after it (`--premake`), rows in the `DEFAULT` partition, or a partition left detach pending. `EctoPartition.check/3` returns the same as a list, for releases.
+
+Fixed
+
+- `mix ecto_partition.status` without table names failed when a table or schema name needs quotes.
+
 ## 0.8.0 - 2026-12-30
 
 Added
