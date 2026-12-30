@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Added
+
+- Time intervals on a `uuid` partition column holding UUIDv7s (or ULIDs). The primary key can then be `id` alone, so other tables can reference it and a lookup by `id` reads one partition.
+- `mix ecto_partition.gen.migration --type uuid`.
+- CI runs on Postgres 18.
+
 ## 0.5.0 - 2026-12-28
 
 Added

@@ -89,6 +89,81 @@ defmodule EctoPartitionTest do
     Repo.query!("INSERT INTO events VALUES (1, '2027-01-01')")
   end
 
+  # A UUIDv7 made at that time, with the other bits set.
+  defp uuid7(time) do
+    ms = time |> DateTime.to_unix(:millisecond)
+    Ecto.UUID.cast!(<<ms::48, 7::4, 0xFFF::12, 2::2, 0x3FFFFFFFFFFFFFFF::62>>)
+  end
+
+  test "monthly partitions on a UUIDv7 primary key" do
+    Repo.query!("CREATE TABLE events (id uuid PRIMARY KEY, name text) PARTITION BY RANGE (id)")
+    Repo.query!("CREATE TABLE plain (event_id uuid REFERENCES events (id))")
+    table = [table: "events", column: :id, interval: :month, premake: 1]
+
+    assert [%{created: ["events_p2026_12", "events_p2027_01"]}] =
+             EctoPartition.maintain(Repo, [table], now: ~U[2026-12-26 10:00:00Z])
+
+    assert [
+             %{from: ~U[2026-12-01 00:00:00.000000Z], to: ~U[2027-01-01 00:00:00.000000Z]},
+             %{from: ~U[2027-01-01 00:00:00.000000Z], to: ~U[2027-02-01 00:00:00.000000Z]}
+           ] = EctoPartition.list(Repo, "events")
+
+    # The first and last millisecond of December are in its partition.
+    for {time, partition} <- [
+          {~U[2026-12-01 00:00:00.000Z], "events_p2026_12"},
+          {~U[2026-12-31 23:59:59.999Z], "events_p2026_12"},
+          {~U[2027-01-01 00:00:00.000Z], "events_p2027_01"}
+        ] do
+      assert %{rows: [[^partition]]} =
+               Repo.query!(
+                 "INSERT INTO events VALUES ('#{uuid7(time)}') RETURNING tableoid::regclass::text"
+               )
+    end
+
+    # Running again changes nothing, and retention drops December.
+    assert [%{created: [], dropped: []}] =
+             EctoPartition.maintain(Repo, [table], now: ~U[2026-12-26 10:00:00Z])
+
+    Repo.query!("DROP TABLE plain")
+
+    assert [%{created: ["events_p2027_02", "events_p2027_03"], dropped: ["events_p2026_12"]}] =
+             EctoPartition.maintain(Repo, [table ++ [retention: {1, :month}]],
+               now: ~U[2027-02-01 00:00:00Z]
+             )
+  end
+
+  test "UUIDv7 keys with a DEFAULT partition and a hand-made last partition" do
+    Repo.query!("CREATE TABLE events (id uuid PRIMARY KEY) PARTITION BY RANGE (id)")
+    Repo.query!("CREATE TABLE events_default PARTITION OF events DEFAULT")
+    Repo.query!("INSERT INTO events VALUES ('#{uuid7(~U[2026-12-05 00:00:00Z])}')")
+    table = [table: "events", interval: :month, premake: 0]
+    now = [now: ~U[2026-12-26 10:00:00Z]]
+
+    assert [%{created: [], skipped: ["events_p2026_12"]}] =
+             EctoPartition.maintain(Repo, [table], now)
+
+    assert 1 = EctoPartition.split_default(Repo, table, ~D[2026-12-01])
+
+    Repo.query!(
+      "CREATE TABLE plain PARTITION OF events FOR VALUES " <>
+        "FROM ('#{uuid7(~U[2027-01-01 00:00:00Z])}') TO ('ffffffff-ffff-ffff-ffff-ffffffffffff')"
+    )
+
+    assert %{from: %DateTime{year: 2027}, to: nil, default: false} =
+             Enum.find(EctoPartition.list(Repo, "events"), &(&1.name == "plain"))
+
+    assert [%{created: [], skipped: []}] =
+             EctoPartition.maintain(Repo, [Keyword.put(table, :premake, 3)], now)
+  end
+
+  test "a uuid key needs a time interval" do
+    Repo.query!("CREATE TABLE events (id uuid PRIMARY KEY) PARTITION BY RANGE (id)")
+
+    assert_raise ArgumentError, ~r/partitioned by a uuid/, fn ->
+      EctoPartition.maintain(Repo, [[table: "events", interval: {:integer, 10}]])
+    end
+  end
+
   test "integer ranges follow the largest key" do
     Repo.query!("CREATE TABLE events (id bigint NOT NULL) PARTITION BY RANGE (id)")
     table = [table: "events", column: :id, interval: {:integer, 1000}, premake: 2]
@@ -1039,6 +1114,15 @@ defmodule EctoPartitionTest do
       Repo.query!("INSERT INTO events (inserted_at) VALUES (now() AT TIME ZONE 'UTC')")
       Ecto.Migrator.run(Repo, path, :down, all: true, log: false)
     end
+
+    path = Path.join(dir, "uuid")
+    args = ["events", "--type", "uuid", "-r", inspect(Repo), "--migrations-path", path]
+    [file] = Mix.Tasks.EctoPartition.Gen.Migration.run(args)
+    refute File.read!(file) =~ "bigserial"
+
+    Ecto.Migrator.run(Repo, path, :up, all: true, log: false)
+    Repo.query!("INSERT INTO events (id) VALUES ('#{uuid7(DateTime.utc_now())}')")
+    Ecto.Migrator.run(Repo, path, :down, all: true, log: false)
 
     assert_raise Mix.Error, ~r/--type must be one of/, fn ->
       Mix.Tasks.EctoPartition.Gen.Migration.run(["events", "--type", "string"])

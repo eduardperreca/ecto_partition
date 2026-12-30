@@ -127,7 +127,21 @@ Per table:
 
 For the process: `repo`, `tables`, `every` (ms, default one hour), `lock_timeout` (ms, default 5000, 0 for none), `timeout` (ms one transaction may take, default the repo's `:timeout`), `name`. To run two of them, give each an `id` with `Supervisor.child_spec/2`.
 
-Partitions are named `events_p2026`, `events_p2026_12`, `events_p2026w52` and `events_p2026_12_26`. Names that would go over Postgres's 63-byte limit get a shortened table part and a hash. Bounds are UTC midnights, so a `:day` partition holds one UTC day. They work for `timestamptz`, `timestamp` (stored as UTC, as Ecto does) and `date` columns, and for a key that is an expression on one of them.
+Partitions are named `events_p2026`, `events_p2026_12`, `events_p2026w52` and `events_p2026_12_26`. Names that would go over Postgres's 63-byte limit get a shortened table part and a hash. Bounds are UTC midnights, so a `:day` partition holds one UTC day. They work for `timestamptz`, `timestamp` (stored as UTC, as Ecto does) and `date` columns, for a key that is an expression on one of them, and for [UUIDv7 keys](#uuidv7-keys).
+
+## UUIDv7 keys
+
+Partitioning by `inserted_at` makes the primary key `(id, inserted_at)`. A UUIDv7 starts with the time it was made, so the table can be partitioned by `id` instead and keep `id` as its whole primary key. Other tables can reference it, and a lookup by `id` reads one partition:
+
+```elixir
+create table(:events, primary_key: false, options: "PARTITION BY RANGE (id)") do
+  add :id, :uuid, primary_key: true
+end
+
+[table: "events", column: :id, interval: :month, retention: {12, :month}]
+```
+
+The ids have to be UUIDv7s, or ULIDs stored as `uuid`. See [the guide](guides/designing_a_table.md#uuidv7-keys) for the schema and for queries by time.
 
 ## Integer ranges
 
