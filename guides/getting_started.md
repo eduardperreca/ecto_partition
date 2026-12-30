@@ -11,7 +11,7 @@ milliseconds, instead of deleting millions of rows.
 
 ```elixir
 # mix.exs
-{:ecto_partition, "~> 0.5"}
+{:ecto_partition, "~> 0.6"}
 ```
 
 With [Igniter](https://hex.pm/packages/igniter), `mix igniter.install ecto_partition`

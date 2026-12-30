@@ -11,7 +11,7 @@ Tables like `events`, `logs` and `audit_rows` grow forever, and keeping them par
 **1. Add the dependency** to `mix.exs`:
 
 ```elixir
-{:ecto_partition, "~> 0.5"}
+{:ecto_partition, "~> 0.6"}
 ```
 
 With [Igniter](https://hexdocs.pm/igniter), `mix igniter.install ecto_partition` adds the dependency and the child spec from step 3 for you.
