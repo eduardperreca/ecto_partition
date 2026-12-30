@@ -34,6 +34,27 @@ end
 Call `MyApp.PartitionAlerts.attach()` when your application starts. The other events are
 in `EctoPartition.maintain/3`.
 
+The events say nothing when maintenance isn't running at all, for example because the
+child spec was removed. To catch that too, check the database itself, in a deploy step
+or a cron job:
+
+```console
+$ mix ecto_partition.status events --check --premake 2
+events (2 partitions, bounds in UTC)
+  events_p2026_12  2026-12-01 00:00  2027-01-01 00:00  24 kB
+  events_p2027_01  2027-01-01 00:00  2027-02-01 00:00  24 kB
+events: 1 partition ready after the current one, expected 2
+** (Mix) Some partitioned tables need attention
+```
+
+It exits with status 1 when a table has no partition for now, has fewer than `--premake`
+ready after it, has rows in its `DEFAULT` partition, or has a partition left detach
+pending. Pass a number below the `:premake` of your maintenance: when a period starts, one
+partition is missing until the next run.
+
+A release has no Mix. Call `EctoPartition.check/3` there, for example from a health check
+endpoint. It returns the same messages in a list, empty when all is well.
+
 To look at the partitions and the last run of each table, add
 `EctoPartition.DashboardPage` to Phoenix LiveDashboard:
 

@@ -1227,6 +1227,116 @@ defmodule EctoPartitionTest do
     assert output =~ ~r/events_p2027_01\s+2027-01-01 00:00\s+2027-02-01 00:00\s+\d+ \w+/
   end
 
+  describe "check" do
+    @now ~U[2026-12-26 10:00:00Z]
+
+    defp problems(opts \\ []),
+      do: EctoPartition.check(Repo, "events", Keyword.put_new(opts, :now, @now))
+
+    test "the current partition and the ones after it" do
+      create_events("timestamptz")
+      assert problems() == ["no partition for 2026-12-26 10:00:00Z"]
+
+      EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 2]], now: @now)
+      assert problems() == []
+      assert problems(premake: 2) == []
+      assert problems(premake: 3) == ["2 partitions ready after the current one, expected 3"]
+
+      # Maintenance stopped: the last partition starts, then ends.
+      assert problems(now: ~U[2027-02-01 00:00:00Z], premake: 0) == []
+
+      assert problems(now: ~U[2027-02-01 00:00:00Z]) ==
+               ["0 partitions ready after the current one, expected 1"]
+
+      assert problems(now: ~U[2027-03-01 00:00:00Z]) == ["no partition for 2027-03-01 00:00:00Z"]
+
+      # Later partitions don't make up for a gap.
+      Repo.query!("DROP TABLE events_p2027_01")
+      assert problems() == ["0 partitions ready after the current one, expected 1"]
+    end
+
+    test "a partition up to MAXVALUE" do
+      create_events("timestamptz")
+
+      Repo.query!(
+        "CREATE TABLE events_old PARTITION OF events FOR VALUES FROM (MINVALUE) TO (MAXVALUE)"
+      )
+
+      assert problems(premake: 5) == []
+    end
+
+    test "integer ranges follow the largest key" do
+      Repo.query!("CREATE TABLE events (id bigint) PARTITION BY RANGE (id)")
+      table = [table: "events", interval: {:integer, 100}, premake: 1]
+      EctoPartition.maintain(Repo, [table])
+      assert problems() == []
+
+      Repo.query!("INSERT INTO events VALUES (150)")
+      assert problems() == ["0 partitions ready after the current one, expected 1"]
+    end
+
+    test "rows in the default partition" do
+      create_events("timestamptz")
+      Repo.query!("CREATE TABLE events_default PARTITION OF events DEFAULT")
+      EctoPartition.maintain(Repo, [[table: "events", interval: :month]], now: @now)
+      assert problems() == []
+
+      Repo.query!("INSERT INTO events VALUES (1, '2000-01-01')")
+      assert problems() == ["default partition events_default has rows"]
+    end
+
+    test "a detach pending partition doesn't count as ready" do
+      create_events("timestamptz")
+      EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 1]], now: @now)
+      leave_pending("events_p2027_01")
+
+      assert problems() == [
+               "0 partitions ready after the current one, expected 1",
+               "events_p2027_01 is detach pending"
+             ]
+    after
+      Repo.query!("DROP TABLE IF EXISTS events_p2027_01")
+    end
+
+    test "refuses tables it can't judge" do
+      Repo.query!("CREATE TABLE plain (id int)")
+
+      assert_raise ArgumentError, ~r/not a range-partitioned/, fn ->
+        EctoPartition.check(Repo, "plain")
+      end
+
+      Repo.query!("CREATE TABLE events (a int, b int) PARTITION BY RANGE (a, b)")
+      assert_raise ArgumentError, ~r/more than one column/, fn -> problems() end
+      assert_raise ArgumentError, ~r/:premake/, fn -> problems(premake: -1) end
+    end
+
+    test "mix ecto_partition.status --check" do
+      create_events("timestamptz")
+      args = ["-r", inspect(Repo), "--check"]
+
+      errors =
+        capture_io(:stderr, fn ->
+          capture_io(fn ->
+            assert_raise Mix.Error, ~r/need attention/, fn -> Status.run(args) end
+          end)
+        end)
+
+      assert errors =~ "events: no partition for "
+
+      EctoPartition.maintain(Repo, [[table: "events", interval: :month, premake: 2]])
+      output = capture_io(fn -> Status.run(args ++ ["--premake", "2", "events"]) end)
+      assert output =~ "events (3 partitions"
+
+      assert_raise Mix.Error, ~r/needs --check/, fn -> Status.run(["--premake", "2"]) end
+    end
+
+    test "mix ecto_partition.status finds tables whose names need quotes" do
+      Repo.query!(~s|CREATE TABLE "my ""events""" (at date) PARTITION BY RANGE (at)|)
+      output = capture_io(fn -> Status.run(["-r", inspect(Repo)]) end)
+      assert output =~ ~s(my "events" (0 partitions)
+    end
+  end
+
   defmodule Archive do
     # The README example.
     alias Ecto.Adapters.SQL
