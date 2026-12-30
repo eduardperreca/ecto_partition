@@ -468,7 +468,8 @@ defmodule EctoPartition do
   # Each transaction makes at most :batch_size changes. Every new or dropped
   # partition holds locks until commit, so doing hundreds at once (a first
   # run with backfill on a daily table) could run out of lock table space
-  # (max_locks_per_transaction). Batches repeat until one has room to spare.
+  # (max_locks_per_transaction). Batches repeat until one has nothing to
+  # create and room to spare.
   defp run_batches(repo, t, now, opts, acc) do
     batch = run_transaction(repo, t, now, opts, acc.skipped)
 
@@ -479,7 +480,7 @@ defmodule EctoPartition do
         skipped: acc.skipped ++ batch.skipped
     }
 
-    if length(batch.created) + length(batch.dropped) + length(batch.kept) < opts[:batch_size],
+    if batch.created == [] and length(batch.dropped) + length(batch.kept) < opts[:batch_size],
       do: acc,
       else: run_batches(repo, t, now, opts, acc)
   end
@@ -494,22 +495,28 @@ defmodule EctoPartition do
           key = partition_key!(repo, t)
 
           with_lock_timeout(repo, opts[:lock_timeout], fn ->
-            existing = list(repo, t.table)
-            budget = opts[:batch_size]
-
-            {created, skipped} =
-              create_missing(repo, t, key, existing, now, budget, skipped_before)
-
-            {dropped, kept} =
-              expire(repo, t, existing, now, budget - length(created), skipped_before)
-
-            %{created: created, dropped: dropped, skipped: skipped ++ kept, kept: kept}
+            run_batch(repo, t, key, now, opts[:batch_size], skipped_before)
           end)
         end,
         Keyword.take(opts, [:timeout])
       )
 
     result
+  end
+
+  # Removing a partition locks the table, creating one doesn't. In separate
+  # transactions, a removal that has to give up does not undo the new
+  # partitions.
+  defp run_batch(repo, t, key, now, budget, skipped_before) do
+    existing = list(repo, t.table)
+    {created, skipped} = create_missing(repo, t, key, existing, now, budget, skipped_before)
+
+    {dropped, kept} =
+      if created == [],
+        do: expire(repo, t, existing, now, budget, skipped_before),
+        else: {[], []}
+
+    %{created: created, dropped: dropped, skipped: skipped ++ kept, kept: kept}
   end
 
   # Keyed on the table's oid, so "events" and "public.events" share a lock.
@@ -600,16 +607,43 @@ defmodule EctoPartition do
 
     created =
       for {from, to, name} <- Enum.reverse(planned) do
-        repo.query!("""
-        CREATE TABLE #{quote_name(name)} PARTITION OF #{quote_name(t.table)}
-        FOR VALUES FROM (#{literal(from, key)}) TO (#{literal(to, key)})
-        """)
-
+        create_partition(repo, t, key, name, from, to)
         Logger.info("ecto_partition: created #{name} [#{from}, #{to})")
         name
       end
 
     {printed_names(repo, created), Enum.reverse(skipped)}
+  end
+
+  # CREATE TABLE ... PARTITION OF would lock the parent against reads and
+  # writes. ATTACH PARTITION doesn't, and has nothing to scan in a new table.
+  # It creates the indexes, foreign keys, triggers and (Postgres 17) identity
+  # itself. LIKE copies the rest, except where the table is stored.
+  defp create_partition(repo, t, key, name, from, to) do
+    parent = quote_name(t.table)
+
+    %{rows: [[storage]]} =
+      repo.query!(
+        """
+        SELECT concat(' USING ' || quote_ident(amname), ' TABLESPACE ' || quote_ident(spcname))
+        FROM pg_class c
+        LEFT JOIN pg_am a ON a.oid = c.relam
+        LEFT JOIN pg_tablespace s ON s.oid = c.reltablespace
+        WHERE c.oid = $1::text::regclass
+        """,
+        [parent]
+      )
+
+    repo.query!("""
+    CREATE TABLE #{quote_name(name)}
+    (LIKE #{parent} INCLUDING ALL EXCLUDING INDEXES EXCLUDING IDENTITY EXCLUDING STATISTICS EXCLUDING COMMENTS)
+    #{storage}
+    """)
+
+    repo.query!("""
+    ALTER TABLE #{parent} ATTACH PARTITION #{quote_name(name)}
+    FOR VALUES FROM (#{literal(from, key)}) TO (#{literal(to, key)})
+    """)
   end
 
   # Integer ranges follow the data: the current range is the one holding the

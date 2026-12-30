@@ -65,6 +65,13 @@ Oban's cron plugin.
 
 ## Locks
 
+Creating a partition doesn't block reads or writes on the table. Two things still take a
+stronger lock for a moment: a `DEFAULT` partition, which Postgres locks and scans, and
+tables that this one references with a foreign key, whose writes wait.
+
+Removing a partition with `:drop` or `:detach` does lock the table. It happens after the
+new partitions are committed, so if it has to give up, they are there anyway.
+
 Maintenance waits at most `:lock_timeout`, 5 seconds by default, for a lock on the
 table. Without that limit, one long report could hold maintenance back, and maintenance
 would hold back everyone else.

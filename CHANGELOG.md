@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+Changed
+
+- New partitions are created as a plain table and added with `ATTACH PARTITION`, which doesn't block reads and writes on the table. `PARTITION OF` took an `ACCESS EXCLUSIVE` lock on it.
+- Partitions are created and removed in separate transactions, so a `DROP` that runs out of `lock_timeout` no longer undoes the new partitions.
+
 ## 0.6.0 - 2026-12-30
 
 Added
