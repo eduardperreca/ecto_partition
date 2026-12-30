@@ -5,6 +5,7 @@
 Added
 
 - `mix ecto_partition.status --check` exits with status 1 when a table needs attention: no partition for now, too few ready after it (`--premake`), rows in the `DEFAULT` partition, or a partition left detach pending. `EctoPartition.check/3` returns the same as a list, for releases.
+- A guide for Ash, with schema-based multitenancy.
 
 Fixed
 

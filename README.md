@@ -96,6 +96,7 @@ end
 - [Retention and archiving](guides/retention.md)
 - [Running in production](guides/production.md)
 - [Converting an existing table](guides/converting-a-table.md)
+- [Using it with Ash](guides/ash.md)
 
 ## Why partition
 
