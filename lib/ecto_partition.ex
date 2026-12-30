@@ -38,6 +38,8 @@ defmodule EctoPartition do
       are created after it. Integer ranges take no `:retention`. Required.
     * `:column` - the partition key column. Optional. When given, maintenance
       raises if the table is not `PARTITION BY RANGE (column)`.
+      It can be a `uuid` column holding UUIDv7s (or ULIDs), which start with
+      their creation time: see [Designing a partitioned table](designing_a_table.md#uuidv7-keys).
     * `:premake` - how many periods after the current one to create. Default `3`.
     * `:retention` - `{n, :day | :week | :month | :year}`. Partitions whose upper bound
       is older than `now - n units` are removed. Default `nil` (keep everything).
@@ -183,7 +185,8 @@ defmodule EctoPartition do
   """
   @spec list(Ecto.Repo.t(), String.t() | atom()) :: [partition()]
   def list(repo, table) do
-    # Integer bounds are digits. The time literal has an offset only for timestamptz columns. Everything
+    # Integer bounds are digits. A UUID holds Unix milliseconds in its first 48 bits; all ones is the
+    # largest UUID, so no bound. The time literal has an offset only for timestamptz columns. Everything
     # else (timestamp, date) is read as UTC, which is how we write it.
     sql = ~S"""
     WITH p AS (
@@ -195,10 +198,14 @@ defmodule EctoPartition do
       WHERE i.inhparent = $1::text::regclass
     )
     SELECT name,
-           CASE WHEN b[1] ~ '^-?\d+$' THEN NULL
+           CASE WHEN b[1] ~ '^(-?\d+$|ffffffff-ffff-)' THEN NULL
+                WHEN b[1] ~ '^[0-9a-f]{8}-' THEN
+                  to_timestamp(('x0000' || replace(left(b[1], 13), '-', ''))::bit(64)::bigint / 1000.0)
                 WHEN b[1] ~ ' .*[+-]\d\d(:\d\d)*$' THEN b[1]::timestamptz
                 ELSE b[1]::timestamp AT TIME ZONE 'UTC' END,
-           CASE WHEN b[2] ~ '^-?\d+$' THEN NULL
+           CASE WHEN b[2] ~ '^(-?\d+$|ffffffff-ffff-)' THEN NULL
+                WHEN b[2] ~ '^[0-9a-f]{8}-' THEN
+                  to_timestamp(('x0000' || replace(left(b[2], 13), '-', ''))::bit(64)::bigint / 1000.0)
                 WHEN b[2] ~ ' .*[+-]\d\d(:\d\d)*$' THEN b[2]::timestamptz
                 ELSE b[2]::timestamp AT TIME ZONE 'UTC' END,
            CASE WHEN b[1] ~ '^-?\d+$' THEN b[1]::bigint END,
@@ -303,19 +310,17 @@ defmodule EctoPartition do
               [parent]
             )
 
-          range = "#{key} >= #{literal(from)} AND #{key} < #{literal(to)}"
-
           with_lock_timeout(repo, opts[:lock_timeout], fn ->
             %{num_rows: moved} =
               repo.query!("""
               CREATE TEMP TABLE ecto_partition_moving AS
-              WITH moved AS (DELETE FROM #{parent} WHERE #{range} RETURNING #{columns})
+              WITH moved AS (DELETE FROM #{parent} WHERE #{range(key, from, to)} RETURNING #{columns})
               SELECT * FROM moved
               """)
 
             repo.query!("""
             CREATE TABLE #{quote_name(name)} PARTITION OF #{parent}
-            FOR VALUES FROM (#{literal(from)}) TO (#{literal(to)})
+            FOR VALUES FROM (#{literal(from, key)}) TO (#{literal(to, key)})
             """)
 
             repo.query!(
@@ -528,16 +533,22 @@ defmodule EctoPartition do
     result
   end
 
-  # Returns the partition key expression, e.g. "inserted_at".
+  # Returns the partition key expression, e.g. "inserted_at", and whether it is
+  # a uuid column, whose bounds are written as UUIDs.
   defp partition_key!(repo, t) do
     %{rows: rows} =
       repo.query!(
-        "SELECT pg_get_partkeydef(partrelid) FROM pg_partitioned_table WHERE partrelid = $1::text::regclass",
+        """
+        SELECT pg_get_partkeydef(partrelid), coalesce(atttypid = 'uuid'::regtype, false)
+        FROM pg_partitioned_table
+        LEFT JOIN pg_attribute ON attrelid = partrelid AND attnum = partattrs[0]
+        WHERE partrelid = $1::text::regclass
+        """,
         [quote_name(t.table)]
       )
 
     case rows do
-      [["RANGE (" <> rest]] ->
+      [["RANGE (" <> rest, uuid]] ->
         # Only the last ")": an expression key ends in "))".
         key = binary_part(rest, 0, byte_size(rest) - 1)
 
@@ -546,7 +557,12 @@ defmodule EctoPartition do
                 "ecto_partition: #{t.table} is partitioned by RANGE (#{key}), expected RANGE (#{t.column})"
         end
 
-        key
+        check!(
+          not uuid or not match?({:integer, _}, t.interval),
+          "#{t.table} is partitioned by a uuid, which needs a time :interval"
+        )
+
+        %{expr: key, uuid: uuid}
 
       _ ->
         raise ArgumentError, "ecto_partition: #{t.table} is not a range-partitioned table"
@@ -586,7 +602,7 @@ defmodule EctoPartition do
       for {from, to, name} <- Enum.reverse(planned) do
         repo.query!("""
         CREATE TABLE #{quote_name(name)} PARTITION OF #{quote_name(t.table)}
-        FOR VALUES FROM (#{literal(from)}) TO (#{literal(to)})
+        FOR VALUES FROM (#{literal(from, key)}) TO (#{literal(to, key)})
         """)
 
         Logger.info("ecto_partition: created #{name} [#{from}, #{to})")
@@ -599,7 +615,7 @@ defmodule EctoPartition do
   # Integer ranges follow the data: the current range is the one holding the
   # largest key. An index on the key (the primary key has one) keeps max fast.
   defp first_and_last(repo, %{interval: {:integer, size}} = t, key, _now) do
-    %{rows: [[max]]} = repo.query!("SELECT max(#{key}) FROM #{quote_name(t.table)}")
+    %{rows: [[max]]} = repo.query!("SELECT max(#{key.expr}) FROM #{quote_name(t.table)}")
     current = period_start(max || 0, t.interval)
     {current, current + t.premake * size}
   end
@@ -624,7 +640,7 @@ defmodule EctoPartition do
     %{rows: [[found]]} =
       repo.query!("""
       SELECT EXISTS (SELECT 1 FROM #{default.name}
-                     WHERE #{key} >= #{literal(from)} AND #{key} < #{literal(to)})
+                     WHERE #{range(key, from, to)})
       """)
 
     if found do
@@ -637,8 +653,19 @@ defmodule EctoPartition do
     found
   end
 
-  defp literal(int) when is_integer(int), do: Integer.to_string(int)
-  defp literal(date), do: "'#{date} 00:00:00+00'"
+  defp range(key, from, to),
+    do: "#{key.expr} >= #{literal(from, key)} AND #{key.expr} < #{literal(to, key)}"
+
+  defp literal(int, _key) when is_integer(int), do: Integer.to_string(int)
+
+  # The smallest UUIDv7 of that midnight: Unix milliseconds in the first 48
+  # bits. The version bits stay zero, so ULIDs stored as uuid fit too.
+  defp literal(date, %{uuid: true}) do
+    ms = date |> bound() |> DateTime.to_unix(:millisecond)
+    "'#{Ecto.UUID.cast!(<<ms::48, 0::80>>)}'"
+  end
+
+  defp literal(date, _key), do: "'#{date} 00:00:00+00'"
 
   defp printed_names(_repo, []), do: []
 
