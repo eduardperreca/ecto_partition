@@ -31,6 +31,7 @@ defmodule EctoPartition.MixProject do
           "guides/retention.md",
           "guides/production.md",
           "guides/converting-a-table.md",
+          "guides/ash.md",
           "CHANGELOG.md"
         ],
         groups_for_extras: [Guides: ~r"guides/"],
